@@ -188,13 +188,27 @@ const THEME_LABELS = { system: 'Theme: as the device', light: 'Theme: light', da
               </button>
             }
 
+            @if (studio.handle()) {
+              <button
+                type="button"
+                id="btn-save"
+                class="vl-round-btn h-8 w-8 px-0"
+                [disabled]="studio.busy() || !studio.unsaved()"
+                (click)="studio.save()"
+                [title]="'Save to ' + studio.handle()!.name + ' (Ctrl+S)'"
+                aria-label="Save"
+              >
+                <vl-icon name="save" [size]="16" />
+              </button>
+            }
+
             <button
               type="button"
               id="btn-export-pdf"
               class="vl-btn-primary py-1.5 text-xs sm:text-sm"
               [disabled]="studio.busy()"
               (click)="studio.exportPdf()"
-              title="Apply anything staged, check it, and download"
+              title="Apply anything staged, check it, and download a copy"
             >
               <vl-icon name="download" [size]="16" />
               <span class="sr-only whitespace-nowrap sm:not-sr-only">Export PDF</span>

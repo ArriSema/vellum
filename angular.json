@@ -46,10 +46,50 @@
                 "glob": "mupdf-wasm.wasm",
                 "input": "node_modules/mupdf/dist",
                 "output": "mupdf"
+              },
+              {
+                "glob": "worker.min.js",
+                "input": "node_modules/tesseract.js/dist",
+                "output": "ocr"
+              },
+              {
+                "glob": "tesseract-core*-lstm.wasm.js",
+                "input": "node_modules/tesseract.js-core",
+                "output": "ocr"
+              },
+              {
+                "glob": "eng.traineddata.gz",
+                "input": "node_modules/@tesseract.js-data/eng/4.0.0_best_int",
+                "output": "ocr"
+              },
+              {
+                "glob": "LICENSE",
+                "input": "node_modules/tesseract.js-core",
+                "output": "ocr"
+              },
+              {
+                "glob": "LICENSE",
+                "input": "node_modules/@fontsource-variable/roboto",
+                "output": "licences/roboto"
+              },
+              {
+                "glob": "LICENSE",
+                "input": "node_modules/@fontsource-variable/plus-jakarta-sans",
+                "output": "licences/plus-jakarta-sans"
+              },
+              {
+                "glob": "LICENSE",
+                "input": "node_modules/@fontsource-variable/jetbrains-mono",
+                "output": "licences/jetbrains-mono"
               }
             ],
             "styles": [
+              "src/fonts.css",
               "src/styles.css"
+            ],
+            "allowedCommonJsDependencies": [
+              "tesseract.js",
+              "regenerator-runtime/runtime"
             ]
           },
           "configurations": {
@@ -74,7 +114,8 @@
                   "inlineCritical": true
                 },
                 "fonts": false
-              }
+              },
+              "serviceWorker": "ngsw-config.json"
             },
             "development": {
               "optimization": false,

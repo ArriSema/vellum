@@ -1,5 +1,8 @@
 import { ChangeDetectionStrategy, Component, ElementRef, HostListener, computed, effect, inject, signal, viewChild } from '@angular/core';
+import { canPickFiles, droppedHandle, onLaunchedWith, pickPdf } from './engine/file-access';
 import { PdfStudioService } from './engine/pdf-worker.service';
+import { RecoveryService } from './engine/recovery.service';
+import { AppInstallService } from './ui/app-install.service';
 import { IconComponent } from './ui/icon/icon.component';
 import { LogoComponent } from './ui/logo.component';
 import { ThemeService } from './ui/theme.service';
@@ -66,8 +69,8 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
       <main class="flex min-h-0 flex-1 overflow-hidden px-2.5 pb-2.5 pt-1">
         @if (!studio.hasDocument()) {
           <!-- Welcome / Dropzone inside the floating panel -->
-          <section class="vl-panel flex flex-1 flex-col items-center justify-center overflow-y-auto p-6 sm:p-10">
-            <div class="flex w-full max-w-2xl flex-col items-center text-center">
+          <section class="vl-panel flex flex-1 flex-col items-center overflow-y-auto p-6 sm:p-10">
+            <div class="my-auto flex w-full max-w-2xl flex-col items-center text-center">
               <vl-logo variant="mark" [size]="56" class="mb-5" />
 
               <h1 class="font-display text-title text-ink">
@@ -106,6 +109,35 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
               <p class="mt-3 text-xs text-ink-faint">
                 Or drop a PDF anywhere in this window
               </p>
+
+              @if (recovery.left().length > 0) {
+                <section class="mt-7 w-full rounded-2xl border border-accent/40 bg-accent-soft/40 p-4 text-left" aria-labelledby="left-title">
+                  <h2 id="left-title" class="flex items-center gap-2 font-display text-sm font-semibold text-ink">
+                    <vl-icon name="history" [size]="18" />
+                    Unsaved work
+                  </h2>
+                  <p class="mt-0.5 text-xs leading-5 text-ink-soft">Kept on this device when its window closed.</p>
+                  <ul class="mt-2 flex flex-col gap-2">
+                    @for (work of recovery.left(); track work.id) {
+                      <li class="flex flex-wrap items-center gap-2 text-sm">
+                        <span class="min-w-0 flex-1 truncate font-medium text-ink">{{ work.filename }}</span>
+                        <span class="text-xs text-ink-faint">{{ when(work.savedAt) }}</span>
+                        <button type="button" class="vl-btn-primary py-1 text-xs" [disabled]="studio.busy()" (click)="recovery.resume(work.id)">
+                          Carry on
+                        </button>
+                        <button
+                          type="button"
+                          class="vl-btn-secondary py-1 text-xs"
+                          (click)="recovery.discard(work.id)"
+                          [attr.aria-label]="'Delete the kept copy of ' + work.filename"
+                        >
+                          Delete
+                        </button>
+                      </li>
+                    }
+                  </ul>
+                </section>
+              }
 
               <!-- What Vellum does, in Lattice's tinted panel of white tiles -->
               <div class="vl-bento mt-9 w-full p-3 text-left">
@@ -158,6 +190,25 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
                     </div>
                   </div>
                 </div>
+              </div>
+
+              <div class="mt-6 flex flex-wrap items-center justify-center gap-x-5 gap-y-2 text-xs text-ink-soft">
+                <label class="flex cursor-pointer items-center gap-2" title="Deleted as soon as the work is saved, exported or closed">
+                  <input
+                    #keepBox
+                    type="checkbox"
+                    class="h-4 w-4 accent-accent"
+                    [checked]="recovery.on()"
+                    (change)="recovery.setOn(keepBox.checked)"
+                  />
+                  Keep a copy of unsaved work on this device
+                </label>
+                @if (app.offer()) {
+                  <button type="button" class="vl-btn-secondary py-1 text-xs" (click)="app.install()">
+                    <vl-icon name="download" [size]="14" />
+                    Install Vellum
+                  </button>
+                }
               </div>
             </div>
           </section>
@@ -224,18 +275,47 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
         >
           <span class="h-2.5 w-2.5 rounded-full bg-accent"></span>
           <span>{{ studio.busyLabel() || 'Working…' }}</span>
+          @if (studio.reading()) {
+            <button type="button" class="font-semibold text-accent" (click)="studio.stopReading()">Stop</button>
+          }
         </div>
       }
 
       <!-- Asked before work that has not been exported is lost -->
       <dialog #leaveDialog class="vl-dialog" aria-labelledby="leave-title" (close)="answerLeave()">
         <div class="px-6 py-5">
-          <h2 id="leave-title" class="text-base font-bold">Close without exporting?</h2>
-          <p class="mt-1 text-sm text-ink-soft">Your changes to {{ studio.filename() }} have not been exported, and will be lost.</p>
+          <h2 id="leave-title" class="text-base font-bold">Close without saving?</h2>
+          <p class="mt-1 text-sm text-ink-soft">Your changes to {{ studio.filename() }} have not been saved or exported, and will be lost.</p>
         </div>
         <footer class="flex flex-wrap justify-end gap-2 border-t border-line px-6 py-4">
           <button type="button" class="vl-btn-secondary" (click)="leaveDialog.close()">Keep working</button>
           <button type="button" class="vl-btn-danger" (click)="leaveDialog.close('discard')">Close and lose them</button>
+        </footer>
+      </dialog>
+
+      <!-- Asked before the only copy of something is written over -->
+      <dialog #overwriteDialog class="vl-dialog" aria-labelledby="overwrite-title" (close)="studio.answerOverwriting(overwriteDialog.returnValue === 'save')">
+        <div class="px-6 py-5">
+          <h2 id="overwrite-title" class="break-words text-base font-bold">Save over {{ studio.handle()?.name }}?</h2>
+          @for (reason of studio.overwriting(); track reason) {
+            <p class="mt-1 text-sm text-ink-soft">
+              @switch (reason) {
+                @case ('redacted') {
+                  What you have redacted will be gone from this file too. To keep the original, export a copy instead.
+                }
+                @case ('unlocked') {
+                  The file will no longer ask for a password.
+                }
+                @case ('changed') {
+                  Something else has changed this file since you opened it, and those changes will be lost.
+                }
+              }
+            </p>
+          }
+        </div>
+        <footer class="flex flex-wrap justify-end gap-2 border-t border-line px-6 py-4">
+          <button type="button" class="vl-btn-secondary" (click)="overwriteDialog.close()">Cancel</button>
+          <button type="button" class="vl-btn-danger" (click)="overwriteDialog.close('save')">Save over it</button>
         </footer>
       </dialog>
 
@@ -280,6 +360,9 @@ export class AppComponent {
   // Ensure ThemeService initializes immediately on app bootstrap
   private readonly _theme = inject(ThemeService);
 
+  protected readonly recovery = inject(RecoveryService);
+  protected readonly app = inject(AppInstallService);
+
   private readonly openFileInput = viewChild<ElementRef<HTMLInputElement>>('openFileInput');
   private readonly mergeFileInput = viewChild<ElementRef<HTMLInputElement>>('mergeFileInput');
   private readonly leaveDialog = viewChild.required<ElementRef<HTMLDialogElement>>('leaveDialog');
@@ -302,7 +385,17 @@ export class AppComponent {
     () => ['highlight', 'underline', 'strikeout', 'comment'].includes(this.studio.activeTool()) && this.studio.notes().length > 0
   );
 
+  private readonly overwriteDialog = viewChild.required<ElementRef<HTMLDialogElement>>('overwriteDialog');
+
   constructor() {
+    onLaunchedWith((handle) => this.leaveThen(() => void this.studio.openHandle(handle)));
+    effect(() => {
+      const dialog = this.overwriteDialog().nativeElement;
+      if (this.studio.overwriting() && !dialog.open) {
+        dialog.returnValue = '';
+        dialog.showModal();
+      }
+    });
     effect(() => {
       const dialog = this.passwordDialog().nativeElement;
       const locked = this.studio.locked();
@@ -313,16 +406,25 @@ export class AppComponent {
 
   protected unlock(event: Event, box: HTMLInputElement): void {
     event.preventDefault();
-    const file = this.studio.locked()?.file;
-    if (!file) return;
+    const locked = this.studio.locked();
+    if (!locked) return;
     const password = box.value;
     box.value = '';
     box.focus();
-    void this.studio.openFile(file, password);
+    void this.studio.openFile(locked.file, password, locked.handle);
   }
 
-  protected triggerOpenFile(): void {
-    this.openFileInput()?.nativeElement.click();
+  protected when(time: number): string {
+    return new Date(time).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  }
+
+  protected async triggerOpenFile(): Promise<void> {
+    if (!canPickFiles()) {
+      this.openFileInput()?.nativeElement.click();
+      return;
+    }
+    const handle = await pickPdf().catch(() => null);
+    if (handle) this.leaveThen(() => void this.studio.openHandle(handle));
   }
 
   protected triggerMergeFile(): void {
@@ -389,12 +491,13 @@ export class AppComponent {
     }
   }
 
-  protected onDrop(event: DragEvent): void {
+  protected async onDrop(event: DragEvent): Promise<void> {
     event.preventDefault();
     this.draggingFile.set(false);
     const file = event.dataTransfer?.files?.[0];
+    const handle = await droppedHandle(event);
     if (file && (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf'))) {
-      this.leaveThen(() => void this.studio.openFile(file));
+      this.leaveThen(() => void this.studio.openFile(file, undefined, handle));
     } else if (file) {
       this.toast.show('Only PDF files can be opened.', 'danger');
     }
@@ -402,7 +505,7 @@ export class AppComponent {
 
   @HostListener('window:keydown', ['$event'])
   protected onKeyDown(event: KeyboardEvent): void {
-    if (!this.studio.hasDocument()) return;
+    if (!this.studio.hasDocument() || document.querySelector('dialog[open]')) return;
     const target = event.target as HTMLElement | null;
     const inInput =
       target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable);
@@ -416,6 +519,14 @@ export class AppComponent {
         box?.focus();
         box?.select();
       }, 30);
+      return;
+    }
+
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
+      event.preventDefault();
+      // A field still being typed in is written to the document as it is left.
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      void this.studio.save();
       return;
     }
 

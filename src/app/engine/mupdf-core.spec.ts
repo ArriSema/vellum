@@ -707,6 +707,49 @@ describe('documents and pages', () => {
     expect(core.getSummary().fields[0].value).toBe('Ann');
   });
 
+  it('makes a scan searchable, and a redaction of a word found in it takes the picture of that word', () => {
+    // A picture of a page: "KEEP SECRET" as black boxes, one for each letter, on white.
+    const scan = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, 612, 792], false);
+    scan.clear(255);
+    const px = scan.getPixels();
+    const words = ['KEEP', 'SECRET'].map((text, w) => ({
+      letters: [...text].map((ch, i) => ({ ch, x0: 100 + w * 60 + i * 10, x1: 108 + w * 60 + i * 10 }))
+    }));
+    for (const { x0, x1 } of words.flatMap((w) => w.letters))
+      for (let y = 100; y < 112; y++) for (let x = x0; x < x1; x++) px.fill(0, (y * 612 + x) * 3, (y * 612 + x) * 3 + 3);
+    for (const turn of [0, 1]) {
+      const doc = new mupdf.PDFDocument();
+      const pictures = doc.newDictionary();
+      pictures.put('P', doc.addImage(new mupdf.Image(new Uint8Array(scan.asPNG()))));
+      const resources = doc.newDictionary();
+      resources.put('XObject', pictures);
+      // Turned, the paper is on its side and the page says to turn it back.
+      doc.insertPage(-1, doc.addPage(turn ? [0, 0, 792, 612] : [0, 0, 612, 792], turn * 90, resources, turn ? '0 612 -792 0 792 0 cm /P Do' : '612 0 0 792 0 0 cm /P Do'));
+      const core = load(new Uint8Array(doc.saveToBuffer('').asUint8Array()));
+      expect(pixel(core, 104, 106)).toEqual([0, 0, 0]);
+      expect(core.findPictures(0, 9)).toEqual([0]);
+      core.addScanText([{ pageIndex: 0, lines: [{ top: 100, bottom: 112, baseline: [100, 112, 218, 112], words }] }]);
+      expect(core.getPageStructure(0).lines.map((l) => l.text.trim())).toEqual(['KEEP SECRET']);
+      // Unseen: the page looks as it did.
+      expect(pixel(core, 109, 106)).toEqual([255, 255, 255]);
+      const marks = find(core, 'SECRET').map((m) => ({ ...m, mode: 'erase' as const }));
+      const { verification } = core.applyEditsAndRedactions(marks, []);
+      expect(verification.verified).toBe(true);
+      expect(core.extractPageText(0).trim()).toBe('KEEP');
+      for (const { x0 } of words[0].letters) expect(pixel(core, x0 + 4, 106)).toEqual([0, 0, 0]);
+      for (const { x0 } of words[1].letters)
+        for (const y of [100, 106, 111]) expect([turn, x0, y, ...pixel(core, x0 + 4, y)]).toEqual([turn, x0, y, 255, 255, 255]);
+
+      // Changing words on a scan takes their picture too, rather than printing over it.
+      const [old] = core.getPageStructure(0).lines;
+      core.applyEditsAndRedactions([], [
+        { id: 'e', pageIndex: 0, kind: 'replace', original: true, originalRect: old.rect, rect: old.rect, text: '.', font: 'Helv', fontSize: 12, colorHex: '#FF0000' }
+      ]);
+      for (const { x0 } of words[0].letters.slice(1)) expect(pixel(core, x0 + 4, 104)).toEqual([255, 255, 255]);
+      expect(core.extractPageText(0).trim()).toBe('.');
+    }
+  });
+
   it('deletes several pages at once, and none of what was on them stays', () => {
     const core = new MuPdfCore(mupdf);
     core.loadSampleDocument();

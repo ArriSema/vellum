@@ -16,6 +16,7 @@ import {
   PdfRect,
   RedactionMark,
   SanitizeOptions,
+  ScanLine,
   SearchMatch,
   SignatureItem,
   TextEditItem,
@@ -494,6 +495,46 @@ export class MuPdfCore {
     });
   }
 
+  /** The pages that are pictures, as scans are, with next to no text to search or select. */
+  findPictures(from: number, to: number): number[] {
+    const doc = this.requireDoc();
+    const found: number[] = [];
+    for (let p = from; p < Math.min(to, doc.countPages()); p++) {
+      const { lines, images } = this.getPageStructure(p);
+      if (lines.reduce((sum, l) => sum + l.text.replace(/\s/g, '').length, 0) >= 40) continue;
+      const [x0, y0, x1, y1] = doc.loadPage(p).getBounds();
+      const area = ([a, b, c, d]: PdfRect) => Math.max(0, c - a) * Math.max(0, d - b);
+      if (images.reduce((sum, i) => sum + area(i.rect), 0) >= 0.4 * (x1 - x0) * (y1 - y0)) found.push(p);
+    }
+    return found;
+  }
+
+  /**
+   * Puts words read from pictures of text into the pages, unseen and each letter over its own picture, so that they can
+   * be searched, copied and redacted like any others.
+   */
+  addScanText(pages: { pageIndex: number; lines: ScanLine[] }[]): EngineState {
+    return this.edit((doc) => {
+      const font = new this.mupdf.Font('Helvetica');
+      const of = new Map<string, number>();
+      for (const page of pages) {
+        for (const { ch } of page.lines.flatMap((l) => l.words.flatMap((w) => w.letters))) {
+          if (ch.trim() && !of.has(ch)) of.set(ch, font.encodeCharacter(ch.codePointAt(0)!));
+        }
+      }
+      of.forEach((glyph, ch) => {
+        if (glyph <= 0) of.delete(ch);
+      });
+      of.set(' ', font.encodeCharacter(32));
+      const glyphs = { font, of };
+      const embedded = embed(doc, glyphs);
+      for (const { pageIndex, lines } of pages) {
+        const ops = lines.map((line) => scanLineOps(line, glyphs));
+        addContent(this.mupdf, doc, pageIndex, ops, { VellumScan: embedded }, {});
+      }
+    });
+  }
+
   /** The letters of a text that the font used in this part of the page does not have. All of them if it cannot be reused. */
   missingLetters(pageIndex: number, area: PdfRect, text: string): string {
     const glyphs = this.fontIn(this.requireDoc().loadPage(pageIndex), normalizeRect(area));
@@ -525,6 +566,23 @@ export class MuPdfCore {
     device.close();
     const best = [...fonts.values()].sort((a, b) => b.inArea - a.inArea)[0];
     return best && best.inArea > 0 && this.canEmbed(best.font) ? best : null;
+  }
+
+  /** Whether an area's words are unseen ones, laid over a picture of them. */
+  private isUnseen(pageIndex: number, area: PdfRect): boolean {
+    let unseen = false;
+    const device = new this.mupdf.Device({
+      ignoreText: (text, ctm) =>
+        text.walk({
+          showGlyph: (_font, trm) => {
+            const [x, y] = [trm[4] * ctm[0] + trm[5] * ctm[2] + ctm[4], trm[4] * ctm[1] + trm[5] * ctm[3] + ctm[5]];
+            unseen ||= x >= area[0] && x <= area[2] && y >= area[1] && y <= area[3];
+          }
+        })
+    });
+    this.requireDoc().loadPage(pageIndex).runPageContents(device, this.mupdf.Matrix.identity);
+    device.close();
+    return unseen;
   }
 
   /** Whether a font can be put back in a file to be used by glyph number: TrueType and CFF can, older kinds cannot. */
@@ -660,7 +718,9 @@ export class MuPdfCore {
       const signed = signatures.filter(onPage);
       const terms = new Set(marks.flatMap((m) => (m.matchedText?.trim() ? [m.matchedText.trim()] : [])));
 
-      this.stripContent(this.requireDoc(), marks, edits, terms);
+      // Words read from a scan are unseen: changing them means taking out their picture.
+      const scanned = edits.filter((e) => e.kind === 'replace' && e.originalRect && this.isUnseen(e.pageIndex, normalizeRect(e.originalRect)));
+      this.stripContent(this.requireDoc(), marks, edits, terms, scanned);
       if (sanitize) this.applySanitizationInPlace(this.requireDoc(), sanitize);
       this.commitAndReload(this.requireDoc());
       const leaks = this.findLeaks(marks);
@@ -719,7 +779,7 @@ export class MuPdfCore {
   }
 
   /** Removes what is under every mark, and the old words of replaced lines. Adds the words it removed to `terms`. */
-  private stripContent(doc: MuPdfNamespace.PDFDocument, marks: RedactionMark[], edits: TextEditItem[], terms: Set<string>): void {
+  private stripContent(doc: MuPdfNamespace.PDFDocument, marks: RedactionMark[], edits: TextEditItem[], terms: Set<string>, scanned: TextEditItem[]): void {
     const P = this.mupdf.PDFPage;
     const touched = new Set<number>();
 
@@ -759,6 +819,12 @@ export class MuPdfCore {
         const area = normalizeRect(e.originalRect!);
         return glyphCores(lines.flatMap((l) => l.chars).filter((c) => c.ch.trim().length > 0 && rectCenterInside(c.rect, area)));
       });
+      redact(
+        scanned.filter((e) => e.pageIndex === p).map((e) => e.originalRect!),
+        P.REDACT_IMAGE_PIXELS,
+        P.REDACT_LINE_ART_NONE,
+        P.REDACT_TEXT_NONE
+      );
       redact(oldLetters, P.REDACT_IMAGE_NONE, P.REDACT_LINE_ART_NONE, P.REDACT_TEXT_REMOVE);
 
       // A match found by search knows its letters. Removing by those, rather than by the whole box, keeps the
@@ -1319,25 +1385,15 @@ function drawOnPage(
   edits: PlacedEdit[],
   signatures: SignatureItem[]
 ): void {
-  const page = doc.loadPage(pageIndex);
-  const obj = page.getObject();
-  // The page may share its resources with others, so it gets its own copy to add to.
-  const copy = (from: MuPdfNamespace.PDFObject) => {
-    const to = doc.newDictionary();
-    if (from.isDictionary()) from.forEach((value, key) => to.put(key, value));
-    return to;
-  };
-  const resources = copy(obj.getInheritable('Resources'));
-  const fonts = copy(resources.get('Font'));
-  const images = copy(resources.get('XObject'));
+  const fonts: Record<string, MuPdfNamespace.PDFObject> = {};
+  const images: Record<string, MuPdfNamespace.PDFObject> = {};
   const n = (v: number) => v.toFixed(4);
-  // Drawn as the page is seen: points down from its top left corner.
-  const ops = [`q ${mupdf.Matrix.invert(page.getTransform()).map((v) => v.toFixed(6)).join(' ')} cm`];
+  const ops: string[] = [];
 
   edits.forEach((edit, i) => {
     const { glyphs, origin, angle } = edit.setting!;
     const name = `VellumF${pageIndex}x${i}x${doc.countObjects()}`;
-    fonts.put(name, embed(doc, glyphs));
+    fonts[name] = embed(doc, glyphs);
     const [cos, sin] = [Math.cos((angle * Math.PI) / 180), Math.sin((angle * Math.PI) / 180)];
     ops.push(`BT ${hexToRgbUnit(edit.colorHex).map(n).join(' ')} rg /${name} ${n(edit.fontSize)} Tf`);
     edit.text.split('\n').forEach((line, row) => {
@@ -1359,11 +1415,36 @@ function drawOnPage(
 
   signatures.forEach((signature, i) => {
     const name = `VellumS${pageIndex}x${i}x${doc.countObjects()}`;
-    images.put(name, doc.addImage(new mupdf.Image(signature.image)));
+    images[name] = doc.addImage(new mupdf.Image(signature.image));
     const [x0, y0, x1, y1] = normalizeRect(signature.rect);
     ops.push(`q ${n(x1 - x0)} 0 0 ${n(y0 - y1)} ${n(x0)} ${n(y1)} cm /${name} Do Q`);
   });
-  ops.push('Q');
+  addContent(mupdf, doc, pageIndex, ops, fonts, images);
+}
+
+/** Adds drawing to the end of a page's content. It is written as the page is seen: points down from its top left corner. */
+function addContent(
+  mupdf: MuPdfModule,
+  doc: MuPdfNamespace.PDFDocument,
+  pageIndex: number,
+  drawing: string[],
+  newFonts: Record<string, MuPdfNamespace.PDFObject>,
+  newImages: Record<string, MuPdfNamespace.PDFObject>
+): void {
+  const page = doc.loadPage(pageIndex);
+  const obj = page.getObject();
+  // The page may share its resources with others, so it gets its own copy to add to.
+  const copy = (from: MuPdfNamespace.PDFObject) => {
+    const to = doc.newDictionary();
+    if (from.isDictionary()) from.forEach((value, key) => to.put(key, value));
+    return to;
+  };
+  const resources = copy(obj.getInheritable('Resources'));
+  const fonts = copy(resources.get('Font'));
+  const images = copy(resources.get('XObject'));
+  Object.entries(newFonts).forEach(([name, font]) => fonts.put(name, font));
+  Object.entries(newImages).forEach(([name, image]) => images.put(name, image));
+  const ops = [`q ${mupdf.Matrix.invert(page.getTransform()).map((v) => v.toFixed(6)).join(' ')} cm`, ...drawing, 'Q'];
 
   resources.put('Font', fonts);
   resources.put('XObject', images);
@@ -1377,6 +1458,32 @@ function drawOnPage(
   });
   contents.push(doc.addStream(`\nQ\n${ops.join('\n')}\n`, {}));
   obj.put('Contents', contents);
+}
+
+/** Unseen letters, each stretched to the width of the picture it stands over, so that a mark on one takes that one. */
+function scanLineOps(line: ScanLine, { font, of }: FontGlyphs): string {
+  const [bx0, by0, bx1, by1] = line.baseline;
+  const at = (x: number) => by0 + ((x - bx0) / Math.max(1, bx1 - bx0)) * (by1 - by0);
+  const middle = (by0 + by1) / 2;
+  // Tall enough for capitals to fill the line, and for the tails of letters to be inside it.
+  const rise = Math.max(1, middle - line.top) / 0.72;
+  const size = Math.max(rise, Math.min(rise * 1.3, (line.bottom - middle) / 0.2));
+  const n = (v: number) => v.toFixed(3);
+  const ops = ['BT 3 Tr /VellumScan 1 Tf'];
+  const put = (ch: string, x0: number, x1: number) => {
+    const glyph = of.get(ch);
+    if (glyph === undefined) return;
+    const stretch = Math.max(0.3, x1 - x0) / (font.advanceGlyph(glyph, 0) || 0.25);
+    ops.push(`${n(stretch)} 0 0 ${n(-size)} ${n(x0)} ${n(at(x0))} Tm <${glyph.toString(16).padStart(4, '0')}> Tj`);
+  };
+  line.words.forEach((word, w) => {
+    word.letters.forEach(({ ch, x0, x1 }, i) => put(ch, x0, Math.max(x1, word.letters[i + 1]?.x0 ?? x1)));
+    const next = line.words[w + 1]?.letters[0];
+    const last = word.letters.at(-1);
+    if (next && last) put(' ', last.x1, next.x0);
+  });
+  ops.push('ET');
+  return ops.join('\n');
 }
 
 /** Puts a font in the file to be used by glyph number, with a list of its letters so that they can be searched and copied. */

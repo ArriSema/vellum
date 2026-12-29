@@ -70,6 +70,14 @@ import { IconComponent } from '../ui/icon/icon.component';
         </div>
       </form>
 
+      @if (studio.pictures().length > 0) {
+        <div class="rounded-2xl bg-warn-soft p-3 text-xs leading-5 text-warn" role="status">
+          {{ studio.pictures().length === 1 ? 'Page ' + (studio.pictures()[0] + 1) + ' is a picture' : studio.pictures().length + ' pages are pictures' }}
+          of text, which this does not search.
+          <button type="button" class="font-semibold underline" [disabled]="studio.busy()" (click)="studio.readPictures()">Recognise text</button>
+        </div>
+      }
+
       <!-- One-click PII detection presets -->
       <div class="flex flex-col gap-1.5">
         <span class="vl-eyebrow">Personal details</span>
@@ -166,7 +174,7 @@ import { IconComponent } from '../ui/icon/icon.component';
           <div class="flex flex-1 flex-col items-center justify-center rounded-2xl bg-canvas/70 p-6 text-center text-xs text-ink-faint">
             <vl-icon name="search" [size]="24" class="mb-2 opacity-50" />
             <p class="font-medium text-ink-soft">Search for a word, or pick a kind of detail above</p>
-            <p class="mt-1">Matches on every page can be marked together. Words inside pictures and scans are not found: draw over those.</p>
+            <p class="mt-1">Matches on every page can be marked together. Words inside pictures are not found: draw over those, or have a scan's text recognised first.</p>
           </div>
         }
       </div>

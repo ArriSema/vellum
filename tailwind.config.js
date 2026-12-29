@@ -22,7 +22,6 @@ module.exports = {
       fontFamily: {
         sans: ['Roboto', 'system-ui', '-apple-system', 'Segoe UI', 'sans-serif'],
         display: ['"Plus Jakarta Sans"', 'Roboto', 'system-ui', 'sans-serif'],
-        content: ['"Public Sans"', 'system-ui', '-apple-system', 'Segoe UI', 'sans-serif'],
         mono: ['"JetBrains Mono"', 'ui-monospace', 'SFMono-Regular', 'Menlo', 'monospace']
       },
       boxShadow: {

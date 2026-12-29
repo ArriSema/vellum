@@ -1,6 +1,6 @@
 # Vellum
 
-A PDF reader, editor and redaction tool that runs entirely in the browser, built with **Angular 20** and **MuPDF WebAssembly**. Documents are opened, changed and saved in a Web Worker on the user's own device; none is ever uploaded. (The page itself loads its fonts from Google Fonts, as Lattice does.)
+A PDF reader, editor and redaction tool that runs entirely in the browser, built with **Angular 20** and **MuPDF WebAssembly**. Documents are opened, changed and saved in a Web Worker on the user's own device; none is ever uploaded. Everything the app needs, its fonts and text recognition included, is served with it, and nothing is fetched from anywhere else.
 
 ## What it does
 
@@ -14,13 +14,21 @@ A PDF reader, editor and redaction tool that runs entirely in the browser, built
 - **Edit text.** Click a line to replace it, or an empty spot to add text. A replacement is set in the document's own font, at the same size and on the same line, if that font has the letters.
 - **Sign.** Draw a signature or use a picture of one, with the paper taken out from behind it. It is never saved, and is forgotten when the window is closed.
 - **Move what is staged.** Marks, text and signatures can be dragged, or moved with the arrow keys, until they are applied. Marks and signatures can be resized. Matches found by Search stay on their letters.
+- **Scans.** Pages that are pictures of text are noticed, and their words can be recognised on the device, in English. They are laid unseen over the page, each letter over its own picture, so that they can be selected, searched and redacted.
+- **Save.** In Chrome and Edge on a computer, Ctrl+S saves to the file that was opened. Vellum asks first if that would write over the unredacted original, take off a password, or undo a change made by something else. Export always makes a copy, and is what other browsers have.
+- **Recovery.** If the window closes or the device stops before work is saved, Vellum offers it again next time.
+- **Works offline, and installs.** After the first visit it opens with no connection. Installed from the browser, it has its own window, and can be chosen to open PDFs from the computer's files.
 - **Pages.** Drag to reorder, rotate, duplicate, insert blank, merge another PDF. Select several to move, download or delete together.
 - **Metadata.** See and edit the document's details, and scrub them with XMP, comments, form fields (flattened, so what they show stays), bookmarks, attachments and scripts.
 - **A check after every redaction.** The stripped file is saved and reopened before any box is drawn, and each marked region is read again for text. The finished file's hidden data (details, bookmarks, comments, fields, tags) is then searched for the redacted words. Export stops the first time if either finds something. The panel shows the file's SHA-256.
 
 ## What to know before relying on it
 
-- **Search reads text, not pictures.** Words in a scan or a photo are not found: draw over them. A regular expression, and so each ready-made pattern, looks within one line at a time.
+- **Search reads text, not pictures.** Words in a scan or a photo are not found until they are recognised, and Search says so when a page is a picture.
+- **Recognised text can be wrong.** A misread name is a name that Search does not find. Look over every page of a scan before sharing it, and draw over what was missed. Handwriting, other languages and pages lying on their side are read badly: turn a page upright first.
+- **Unsaved work is kept in the browser's storage**, unencrypted, and until a redaction is applied that includes what it is to remove. It is deleted once the work is saved, exported or closed, or after seven days at the next visit. The start page has a switch for it, to turn off on a shared computer. An unlocked PDF is never kept.
+- **Text recognition needs a connection the first time**, for about 7 MB. After that it works offline.
+- **Search looks line by line.** A regular expression, and so each ready-made pattern, looks within one line at a time.
 - **The check reads text, not pictures.** Image pixels under a mark are removed, but the check does not look at them.
 - **A drawn region takes everything it touches.** A letter or line drawing that is only partly inside goes whole, such as a table's border or a cell's shading. Marks made by Search take only the matched letters, but the same rule for drawings.
 - **The document's own font may lack a letter.** A PDF carries only the letters it uses, and Vellum knows those it can see on the page. If one is missing, or the font is of a kind that cannot be reused, the words are set in a standard font of the same weight and slope, and Vellum says so first. Text does not flow: a longer line does not push the next one down.
@@ -42,6 +50,8 @@ The logo is in `public/brand/` and `src/app/ui/logo.component.ts`. The wordmark 
 ## How the reader works
 
 `src/app/workspace/pdf-canvas.component.ts` lays every page out as empty room and puts in only those near the window (`page-view.component.ts`), so a document's length costs little. Pages and thumbnails are drawn one at a time through `src/app/reader/page-loader.service.ts`, which drops whatever has been scrolled past. The words over each picture are invisible browser text, made in `src/app/reader/text-layer.ts`.
+
+The parts kept for offline use are listed in `ngsw-config.json`. `firebase.json` must go on serving `ngsw-worker.js` and `ngsw.json` uncached, or people would be left on an old version.
 
 ## Development
 

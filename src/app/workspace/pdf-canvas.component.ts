@@ -66,6 +66,23 @@ interface Anchor {
         <vl-find-bar class="absolute right-4 top-3 z-40 max-w-[calc(100%-2rem)]" />
       }
 
+      <!-- A scan: its words cannot be selected or found until they are read -->
+      @if (studio.pictures().length > 0 && !studio.picturesDismissed() && !studio.reading() && !studio.findOpen()) {
+        <div
+          class="absolute left-1/2 top-3 z-30 flex w-max max-w-[calc(100%-1.5rem)] -translate-x-1/2 items-center gap-2 rounded-2xl border border-line bg-surface px-3 py-1.5 text-xs text-ink-soft shadow-lg"
+          role="status"
+        >
+          <vl-icon name="document_scanner" [size]="16" class="text-accent" />
+          <span>{{ studio.pictures().length === 1 ? '1 page is a picture' : studio.pictures().length + ' pages are pictures' }} of text, and cannot be searched.</span>
+          <button type="button" id="btn-read-scan" class="vl-btn-primary whitespace-nowrap py-1 text-xs" [disabled]="studio.busy()" (click)="studio.readPictures()">
+            Recognise text
+          </button>
+          <button type="button" class="vl-icon-btn h-6 w-6" (click)="studio.picturesDismissed.set(true)" aria-label="Dismiss" title="Dismiss">
+            <vl-icon name="close" [size]="14" />
+          </button>
+        </div>
+      }
+
       <!-- Quiet floating pager and zoom -->
       <div
         class="absolute bottom-4 left-1/2 z-40 flex -translate-x-1/2 items-center gap-1 rounded-full border border-line/70 bg-surface/95 px-2.5 py-1 text-xs text-ink shadow-lg backdrop-blur"

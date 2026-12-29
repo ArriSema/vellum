@@ -151,6 +151,15 @@ export interface FormField {
   options: { value: string; label: string }[];
 }
 
+/** A line of words read from a picture of text, in points on the page. */
+export interface ScanLine {
+  top: number;
+  bottom: number;
+  /** Where the letters stand, at the line's left and right ends. */
+  baseline: [number, number, number, number];
+  words: { letters: { ch: string; x0: number; x1: number }[] }[];
+}
+
 export interface SearchMatch {
   id: string;
   pageIndex: number;

@@ -8,6 +8,7 @@ import type {
   PdfRect,
   RedactionMark,
   SanitizeOptions,
+  ScanLine,
   SignatureItem,
   TextEditItem,
   TextSpan
@@ -25,6 +26,8 @@ type WorkerCommand =
   | { type: 'addMarkup'; kind: MarkupKind; spans: TextSpan[]; colorHex: string }
   | { type: 'addComment'; pageIndex: number; at: [number, number]; contents: string; colorHex: string }
   | { type: 'changeNote'; note: Pick<PageNote, 'pageIndex' | 'index' | 'type'>; change: { contents?: string; colorHex?: string } | null }
+  | { type: 'findPictures'; fromPage: number; toPage: number }
+  | { type: 'addScanText'; pages: { pageIndex: number; lines: ScanLine[] }[] }
   | { type: 'missingLetters'; pageIndex: number; area: PdfRect; text: string }
   | { type: 'rotatePage'; pageIndex: number; deltaDegrees: 90 | -90 }
   | { type: 'reorderPages'; newOrder: number[] }
@@ -120,6 +123,12 @@ addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
         break;
       case 'changeNote':
         result = core.changeNote(command.note, command.change);
+        break;
+      case 'findPictures':
+        result = core.findPictures(command.fromPage, command.toPage);
+        break;
+      case 'addScanText':
+        result = core.addScanText(command.pages);
         break;
       case 'missingLetters':
         result = core.missingLetters(command.pageIndex, command.area, command.text);

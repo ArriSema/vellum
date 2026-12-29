@@ -1,4 +1,4 @@
-import { Injectable, WritableSignal, computed, inject, signal } from '@angular/core';
+import { Injectable, WritableSignal, computed, effect, inject, signal, untracked } from '@angular/core';
 import { ToastService } from '../ui/toast.service';
 import {
   DEFAULT_SANITIZE_OPTIONS,
@@ -15,6 +15,7 @@ import {
   RedactionMark,
   RedactionMode,
   SanitizeOptions,
+  ScanLine,
   SearchMatch,
   SignatureItem,
   TextSpan,
@@ -23,7 +24,9 @@ import {
   ToolMode,
   VerificationReport
 } from './pdf-models';
+import { FileHandle } from './file-access';
 import { moveTogether } from './page-order';
+import { TextReader, startReader } from '../reader/ocr';
 import { rotateRect } from './rotate-rect';
 
 interface HistorySnapshot {
@@ -34,6 +37,16 @@ interface HistorySnapshot {
   activePageIndex: number;
   redacted: boolean;
 }
+
+/** Work that has not been saved, with all that is needed to carry on with it. */
+export interface Draft extends HistorySnapshot {
+  filename: string;
+  handle: FileHandle | null;
+  lastModified: number;
+}
+
+/** Why saving over the file needs a yes first. */
+export type OverwriteReason = 'redacted' | 'unlocked' | 'changed';
 
 type EngineResult = { summary: DocumentSummary; bytes: Uint8Array };
 
@@ -66,6 +79,13 @@ export class PdfStudioService {
   private changing: Promise<unknown> = Promise.resolve();
   private nudgedAt = 0;
   private letterTimer = 0;
+  private picturesRun = 0;
+  private stopping = false;
+  /** When the file being worked on was last changed, as far as this window knows. */
+  private lastModified = 0;
+  /** Whether the file saved to already lacks what has been redacted. */
+  private redactionSaved = false;
+  private answerOverwrite: ((yes: boolean) => void) | null = null;
 
   // Core document signals
   readonly engineReady = signal(false);
@@ -131,7 +151,19 @@ export class PdfStudioService {
   /** Where the reader was last asked to go; a new object each time. */
   readonly destination = signal<PagePlace | null>(null);
   /** A PDF waiting for its password. */
-  readonly locked = signal<{ file: File; wrong: boolean } | null>(null);
+  readonly locked = signal<{ file: File; handle: FileHandle | null; wrong: boolean } | null>(null);
+  /** The file itself, where the browser lets it be saved to. */
+  readonly handle = signal<FileHandle | null>(null);
+  /** Whether it was opened with a password, which a saved copy no longer has. */
+  private readonly unlocked = signal(false);
+  /** Asked before saving over the file. */
+  readonly overwriting = signal<OverwriteReason[] | null>(null);
+
+  /** The pages that are pictures of text, which cannot be searched until they are read. */
+  readonly pictures = signal<number[]>([]);
+  /** Whether the offer to read them has been put away, for this document. */
+  readonly picturesDismissed = signal(false);
+  readonly reading = signal(false);
 
   // History
   private readonly undoStack = signal<HistorySnapshot[]>([]);
@@ -146,6 +178,13 @@ export class PdfStudioService {
   readonly pendingCount = computed(() => this.redactions().length + this.textEdits().length + this.signatures().length);
   /** Work that closing the document would lose. */
   readonly unsaved = computed(() => this.pendingCount() > 0 || this.typing() || this.currentBytes() !== this.keptBytes());
+
+  /** What to keep in case the window closes. Not for an unlocked PDF: a copy would be one without its password. */
+  readonly draft = computed<Draft | null>(() => {
+    const snap = this.snapshot();
+    if (!snap || !this.unsaved() || this.unlocked()) return null;
+    return { ...snap, filename: this.filename() ?? 'document.pdf', handle: this.handle(), lastModified: this.lastModified };
+  });
 
   readonly outline = computed(() => this.summary()?.outline ?? []);
   readonly notes = computed(() => this.summary()?.notes ?? []);
@@ -167,6 +206,10 @@ export class PdfStudioService {
 
   constructor() {
     this.initWorker();
+    effect(() => {
+      this.layoutVersion();
+      untracked(() => void this.findPictures());
+    });
   }
 
   private initWorker(): void {
@@ -201,7 +244,16 @@ export class PdfStudioService {
     });
   }
 
-  async openFile(file: File, password?: string): Promise<void> {
+  /** Opens a file that can later be saved to. */
+  async openHandle(handle: FileHandle): Promise<void> {
+    try {
+      await this.openFile(await handle.getFile(), undefined, handle);
+    } catch {
+      this.toast.show('That file could not be opened.', 'danger');
+    }
+  }
+
+  async openFile(file: File, password?: string, handle: FileHandle | null = null): Promise<void> {
     await this.settle();
     await this.attempt('Opening PDF…', async () => {
       const bytes = new Uint8Array(await file.arrayBuffer());
@@ -209,14 +261,32 @@ export class PdfStudioService {
         const res = await this.callWorker<EngineResult>({ type: 'loadBytes', bytes, password });
         this.locked.set(null);
         this.resetSessionState(file.name, res.bytes, res.summary);
+        this.handle.set(handle);
+        this.lastModified = file.lastModified;
+        this.unlocked.set(password !== undefined);
       } catch (err) {
         if ((err as { code?: string }).code !== 'password') throw err;
-        this.locked.set({ file, wrong: password !== undefined });
+        this.locked.set({ file, handle, wrong: password !== undefined });
         return;
       }
       if (password !== undefined) {
         this.toast.show('Unlocked. A copy you export will open without the password.', 'info', 6000);
       }
+    });
+  }
+
+  /** Carries on with work that was kept when its window closed. Returns whether it could be opened. */
+  async resume(draft: Draft): Promise<boolean> {
+    await this.settle();
+    return this.attempt('Opening your work…', async () => {
+      const { summary } = await this.callWorker<EngineResult>({ type: 'loadBytes', bytes: draft.bytes });
+      this.resetSessionState(draft.filename, draft.bytes, summary);
+      // Nothing on disk holds this yet.
+      this.keptBytes.set(null);
+      this.handle.set(draft.handle);
+      this.lastModified = draft.lastModified;
+      this.restore(draft);
+      this.selectPage(draft.activePageIndex);
     });
   }
 
@@ -239,6 +309,8 @@ export class PdfStudioService {
     this.layoutVersion.update((v) => v + 1);
     this.currentBytes.set(null);
     this.keptBytes.set(null);
+    this.handle.set(null);
+    this.unlocked.set(false);
     this.redacted.set(false);
     this.searchQuery.set('');
     this.filename.set(null);
@@ -492,7 +564,10 @@ export class PdfStudioService {
         sanitize: redactions.length > 0 && this.scrubOnApply() ? this.sanitizeOptions() : undefined
       });
       this.accept(res);
-      if (redactions.length > 0) this.redacted.set(true);
+      if (redactions.length > 0) {
+        this.redacted.set(true);
+        this.redactionSaved = false;
+      }
       // Only those sent: one drawn while this ran is still waiting.
       this.redactions.update((list) => list.filter((r) => !redactions.includes(r)));
       this.textEdits.update((list) => list.filter((e) => !textEdits.includes(e)));
@@ -770,18 +845,140 @@ export class PdfStudioService {
 
   // --- Export ---
 
+  /** The document with everything staged applied and checked, or null if it should not go out as it is. */
+  private async finished(): Promise<Uint8Array | null> {
+    if (this.pendingCount() > 0) {
+      const report = await this.applyPendingChanges();
+      if (!report) return null;
+      if (!report.verified) {
+        this.toast.show('Not saved: the check found something left. See the panel, then save or export again if you accept it.', 'danger', 8000);
+        return null;
+      }
+    }
+    return this.currentBytes();
+  }
+
+  /** Saves over the file that was opened, or downloads a copy where the browser cannot. */
+  async save(): Promise<void> {
+    const handle = this.handle();
+    if (!handle) return this.exportPdf();
+    if (!this.hasDocument() || this.busy()) return;
+    try {
+      // First, while the browser still sees this as the answer to a click.
+      if ((await handle.requestPermission?.({ mode: 'readwrite' })) === 'denied') {
+        this.toast.show('The browser was not allowed to change that file. Export a copy instead.', 'info', 6000);
+        return;
+      }
+      await this.settle();
+      const onDisk = await handle.getFile().catch(() => null);
+      const reasons: OverwriteReason[] = [];
+      if (onDisk && this.lastModified && onDisk.lastModified !== this.lastModified) reasons.push('changed');
+      if (this.redactions().length > 0 || (this.redacted() && !this.redactionSaved)) reasons.push('redacted');
+      if (this.unlocked()) reasons.push('unlocked');
+      if (reasons.length > 0 && !(await this.mayOverwrite(reasons))) return;
+
+      const bytes = await this.finished();
+      if (!bytes) return;
+      await this.attempt('Saving…', async () => {
+        // The browser writes to a file beside it, and swaps the two only once all of it is written.
+        const file = await handle.createWritable();
+        try {
+          await file.write(new Uint8Array(bytes));
+          await file.close();
+        } catch (err) {
+          await file.abort().catch(() => undefined);
+          throw new Error(`Not saved: ${(err as Error).message}`);
+        }
+        this.lastModified = (await handle.getFile()).lastModified;
+        this.keptBytes.set(bytes);
+        // The file now is what these would warn about.
+        this.unlocked.set(false);
+        this.redactionSaved = this.redacted();
+        this.toast.show(`Saved ${handle.name}`, 'success');
+      });
+    } catch (err) {
+      this.toast.show(`Not saved: ${(err as Error).message} Export a copy instead.`, 'danger', 8000);
+    }
+  }
+
+  private mayOverwrite(reasons: OverwriteReason[]): Promise<boolean> {
+    this.answerOverwrite?.(false);
+    this.overwriting.set(reasons);
+    return new Promise((resolve) => (this.answerOverwrite = resolve));
+  }
+
+  answerOverwriting(yes: boolean): void {
+    this.overwriting.set(null);
+    this.answerOverwrite?.(yes);
+    this.answerOverwrite = null;
+  }
+
+  // --- Scans ---
+
+  /** Looks for pages that are pictures of text, a few at a time so that nothing waits for it. */
+  private async findPictures(): Promise<void> {
+    const run = ++this.picturesRun;
+    const found: number[] = [];
+    const count = this.pages().length;
+    // The pages in view are drawn first.
+    await new Promise((done) => window.setTimeout(done, 400));
+    for (let from = 0; from < count; from += SEARCH_PAGES) {
+      if (run !== this.picturesRun) return;
+      const some = await this.callWorker<number[]>({ type: 'findPictures', fromPage: from, toPage: from + SEARCH_PAGES }).catch(() => []);
+      if (run !== this.picturesRun) return;
+      found.push(...some);
+    }
+    this.pictures.set(found);
+  }
+
+  /** Reads the words in the pages that are pictures, and lays them unseen over the pages. */
+  async readPictures(): Promise<void> {
+    const pages = this.pictures();
+    if (pages.length === 0) return;
+    this.stopping = false;
+    await this.change('Getting ready to read…', async () => {
+      this.reading.set(true);
+      let reader: TextReader | null = null;
+      try {
+        reader = await startReader().catch(() => {
+          throw new Error('Text recognition could not be loaded. It needs a connection the first time.');
+        });
+        const read: { pageIndex: number; lines: ScanLine[] }[] = [];
+        for (const [i, pageIndex] of pages.entries()) {
+          if (this.stopping) break;
+          this.busyLabel.set(`Reading page ${pageIndex + 1} (${i + 1} of ${pages.length})`);
+          const { width, height } = this.pages()[pageIndex];
+          // As a 300 dpi scan has it, which is what the recogniser was made for.
+          const scale = Math.min(300 / 72, 5000 / Math.max(width, height));
+          const { png } = await this.callWorker<{ png: Uint8Array }>({ type: 'renderPage', pageIndex, scale });
+          const lines = await reader.read(png, scale);
+          if (lines.length > 0) read.push({ pageIndex, lines });
+        }
+        if (read.length > 0) this.accept(await this.callWorker<EngineResult>({ type: 'addScanText', pages: read }));
+        await this.findPictures();
+        if (!this.stopping) this.picturesDismissed.set(true);
+        if (read.length > 0) {
+          const pagesRead = read.length === 1 ? '1 page' : `${read.length} pages`;
+          this.toast.show(`Read ${pagesRead}. The words can now be searched, copied and redacted. Some may be misread.`, 'success', 7000);
+        } else if (!this.stopping) {
+          this.toast.show('No words were found in those pictures.', 'info');
+        }
+      } finally {
+        this.reading.set(false);
+        void reader?.close();
+      }
+    });
+  }
+
+  stopReading(): void {
+    this.stopping = true;
+    this.busyLabel.set('Stopping after this page…');
+  }
+
   async exportPdf(): Promise<void> {
     await this.settle();
     if (!this.hasDocument() || this.busy()) return;
-    if (this.pendingCount() > 0) {
-      const report = await this.applyPendingChanges();
-      if (!report) return;
-      if (!report.verified) {
-        this.toast.show('Not exported: the check found something left. See the panel, then export again if you accept it.', 'danger', 8000);
-        return;
-      }
-    }
-    const bytes = this.currentBytes();
+    const bytes = await this.finished();
     if (!bytes) return;
     const base = (this.filename() ?? 'document.pdf').replace(/\.pdf$/i, '');
     const outName = `${base}-${this.redacted() ? 'redacted' : 'edited'}.pdf`;
@@ -852,7 +1049,8 @@ export class PdfStudioService {
           snap.activePageIndex === this.activePageIndex();
         this.accept({ summary, bytes: snap.bytes }, !samePages);
         this.restore(snap);
-        if (!samePages) this.selectPage(snap.activePageIndex);
+        if (samePages) void this.findPictures();
+        else this.selectPage(snap.activePageIndex);
         await this.afterChange();
       });
       if (!restored) return;
@@ -926,11 +1124,12 @@ export class PdfStudioService {
     const redo = this.redoStack();
     this.pushUndo();
     const before = this.currentBytes();
-    const done = await this.attempt(label, async () => {
+    await this.attempt(label, async () => {
       await fn();
       await this.afterChange();
     });
-    if (!done && this.currentBytes() === before) {
+    // Nothing to undo, if it failed or came to nothing.
+    if (this.currentBytes() === before) {
       this.undoStack.set(undo);
       this.redoStack.set(redo);
     }
@@ -969,6 +1168,11 @@ export class PdfStudioService {
     this.filename.set(filename);
     this.currentBytes.set(bytes);
     this.keptBytes.set(bytes);
+    this.handle.set(null);
+    this.lastModified = 0;
+    this.redactionSaved = false;
+    this.unlocked.set(false);
+    this.picturesDismissed.set(false);
     this.redacted.set(false);
     this.summary.set(summary);
     this.activePageIndex.set(0);
