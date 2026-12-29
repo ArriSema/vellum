@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-14 -14 630 128" fill="none" stroke="currentColor" stroke-width="16" stroke-linecap="round" stroke-linejoin="round">
+  <!-- V (the U's stems, folded to a point at 45 degrees, so the two are told apart) --><path d="M8 8 V64 L36 92 L64 64 V8"/>
+  <!-- E --><path d="M166 8 H114 V92 H166"/><path d="M114 50 H154"/>
+  <!-- L L --><path d="M216 8 V92 H264"/><path d="M314 8 V92 H362"/>
+  <!-- U --><path d="M412 8 V92 H468 V8"/>
+  <!-- M (Infer's arch with a stem to its middle) --><path d="M518 92 V8 H602 V92"/><path d="M560 8 V50"/>
+</svg>
