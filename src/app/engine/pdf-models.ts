@@ -43,6 +43,8 @@ export interface RedactionMark {
   label: string;
   source: 'manual' | 'search';
   matchedText?: string;
+  /** The middle of each matched letter: what is removed as text, so that its neighbours are not. */
+  textRects?: PdfRect[];
 }
 
 export interface TextEditItem {
@@ -64,6 +66,7 @@ export interface SearchMatch {
   text: string;
   context: string;
   rect: PdfRect;
+  textRects: PdfRect[];
 }
 
 export interface PdfMetadata {
@@ -100,6 +103,8 @@ export interface VerificationReport {
   verified: boolean;
   checkedTerms: number;
   leakedTerms: string[];
+  /** Redacted words still found in the file's details, bookmarks, comments, fields or tags. */
+  hiddenTerms: string[];
   checkedRegions: number;
   leakedRegions: number;
   metadataClean: boolean;
@@ -119,44 +124,51 @@ export interface PiiPreset {
   label: string;
   pattern: string;
   description: string;
+  caseSensitive?: boolean;
 }
 
 export const PII_PRESETS: PiiPreset[] = [
   {
     id: 'email',
     label: 'Emails',
-    pattern: '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}',
+    pattern: '[A-Za-z0-9._%+\\-]+@[A-Za-z0-9.\\-]+\\.[A-Za-z]{2,}',
     description: 'Email addresses'
   },
   {
     id: 'phone',
     label: 'Phone numbers',
-    pattern: '(?:\\+?\\d{1,3}[\\s.-]?)?(?:\\(?\\d{2,4}\\)?[\\s.-]?)\\d{3}[\\s.-]?\\d{4}',
+    // International (+27 82 …), then national with a leading 0, then US style. Never part of a longer number.
+    pattern:
+      '(?<![\\w+])(?:\\+\\d{1,3}(?:[\\s.\\-]?\\(?\\d{1,5}\\)?){2,5}|(?!\\d{12})\\(?0\\d{1,4}\\)?(?:[\\s.\\-]?\\d{3,4}){2}|\\(?\\d{3}\\)?[\\s.\\-]\\d{3}[\\s.\\-]\\d{4})(?!\\d)',
     description: 'Local and international phone numbers'
   },
   {
     id: 'id-number',
     label: 'ID / SSN',
-    pattern: '\\b(?:\\d{13}|\\d{3}-\\d{2}-\\d{4})\\b',
+    pattern: '\\b(?:\\d{13}|\\d{6} \\d{4} \\d{3}|\\d{3}-\\d{2}-\\d{4})\\b',
     description: '13-digit SA IDs and US SSNs'
   },
   {
     id: 'card',
     label: 'Card numbers',
-    pattern: '\\b(?:\\d{4}[\\s-]?){3}\\d{4}\\b',
-    description: '16-digit payment card numbers'
+    pattern: '\\b(?:(?:\\d{4}[\\s\\-]?){3}\\d{4}|3[47]\\d{2}[\\s\\-]?\\d{6}[\\s\\-]?\\d{5})\\b',
+    description: '16-digit payment card numbers, and 15-digit American Express'
   },
   {
     id: 'account',
     label: 'Account / Ref',
-    pattern: '\\b(?:ACC|IBAN|REF)[\\s:-]?[A-Z0-9-]{6,22}\\b',
-    description: 'Account, IBAN, and reference codes'
+    // The code must hold a digit, so that words such as Reference and Accountant are not taken for one.
+    pattern:
+      '\\b(?:(?:ACC|Acc|acc|REF|Ref|ref)[\\s:.\\-]{0,2}(?=[A-Za-z0-9\\-]*\\d)[A-Za-z0-9\\-]{5,22}|[A-Z]{2}\\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?)\\b',
+    description: 'Account and reference codes, and IBANs',
+    caseSensitive: true
   },
   {
     id: 'currency',
     label: 'Amounts',
-    pattern: '(?:R|ZAR|USD|\\$|€|£)\\s?\\d{1,3}(?:[,\\s]\\d{3})*(?:\\.\\d{2})?',
-    description: 'Monetary figures'
+    pattern: '(?<![A-Za-z])(?:R|ZAR|USD|EUR|GBP|US\\$|\\$|€|£)\\s?\\d+(?:[.,\\s]\\d{3})*(?:[.,]\\d{1,2})?(?!\\d)',
+    description: 'Monetary figures',
+    caseSensitive: true
   }
 ];
 

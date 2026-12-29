@@ -22,6 +22,8 @@ export type MuPdfModule = typeof MuPdfNamespace;
 interface CharEntry {
   ch: string;
   rect: PdfRect;
+  /** Where the letter stands on its line. */
+  origin: [number, number];
 }
 
 interface LineEntry {
@@ -50,9 +52,34 @@ export class MuPdfCore {
     if (!pdf) {
       throw new Error('The selected file could not be opened as a PDF document.');
     }
+    assertReadable(raw);
+    const previous = { doc: this.doc, bytes: this.currentBytes };
     this.doc = pdf;
     this.currentBytes = copy;
-    return this.getSummary();
+    try {
+      const summary = this.getSummary();
+      if (summary.pageCount === 0) throw new Error('This PDF has no pages.');
+      return summary;
+    } catch (err) {
+      this.doc = previous.doc;
+      this.currentBytes = previous.bytes;
+      throw err;
+    }
+  }
+
+  /**
+   * Runs a change to the document. If it fails part of the way, the document
+   * goes back to its last saved bytes, so half a change is never kept.
+   */
+  private atomically<T>(change: () => T): T {
+    const bytes = this.currentBytes;
+    try {
+      return change();
+    } catch (err) {
+      this.doc = this.mupdf.Document.openDocument(bytes, 'application/pdf').asPDF();
+      this.currentBytes = bytes;
+      throw err;
+    }
   }
 
   /**
@@ -287,11 +314,13 @@ export class MuPdfCore {
     let re: RegExp;
     try {
       const flags = options.caseSensitive ? 'g' : 'gi';
-      const source = options.regex ? trimmed : escapeRegExp(trimmed);
+      // In a plain search, any run of white space matches any other (a phrase may be spaced out, or wrap).
+      const source = options.regex ? normaliseText(trimmed) : escapeRegExp(normaliseText(trimmed)).replace(/\s+/g, '\\s+');
       re = new RegExp(source, flags);
     } catch (err) {
       throw new Error(`Invalid search pattern: ${(err as Error).message}`);
     }
+    const mayWrap = !options.regex && /\s/.test(trimmed);
 
     const pageCount = doc.countPages();
     let matchCounter = 0;
@@ -299,174 +328,207 @@ export class MuPdfCore {
     for (let pageIndex = 0; pageIndex < pageCount; pageIndex++) {
       const page = doc.loadPage(pageIndex);
       const { lines } = this.walkPageStructure(page, pageIndex);
+      const texts = lines.map((line) => normaliseText(line.text));
 
-      for (const line of lines) {
-        re.lastIndex = 0;
-        let m: RegExpExecArray | null;
-        while ((m = re.exec(line.text)) !== null) {
-          if (m[0].length === 0) {
-            re.lastIndex++;
-            continue;
-          }
-          const start = m.index;
-          const end = start + m[0].length;
-          const slice = line.chars.slice(start, end);
-          if (slice.length === 0) continue;
+      const push = (lineIndex: number, start: number, end: number) => {
+        const line = lines[lineIndex];
+        const slice = line.chars.slice(start, end).filter((c) => c.ch.trim().length > 0);
+        if (slice.length === 0) return;
+        const text = line.text;
+        const rect = unionRects(slice.map((c) => c.rect));
+        const pad = 1.25;
+        const ctxStart = Math.max(0, start - 22);
+        const ctxEnd = Math.min(text.length, end + 22);
+        matches.push({
+          id: `m-${pageIndex}-${matchCounter++}`,
+          pageIndex,
+          text: text.slice(start, end).trim(),
+          context: (ctxStart > 0 ? '…' : '') + text.slice(ctxStart, ctxEnd).trim() + (ctxEnd < text.length ? '…' : ''),
+          rect: [Math.max(0, rect[0] - pad), Math.max(0, rect[1] - pad), rect[2] + pad, rect[3] + pad],
+          textRects: glyphCores(slice)
+        });
+      };
 
-          const rect = unionRects(slice.map((c) => c.rect));
-          const pad = 1.25;
-          const padded: PdfRect = [
-            Math.max(0, rect[0] - pad),
-            Math.max(0, rect[1] - pad),
-            rect[2] + pad,
-            rect[3] + pad
-          ];
-
-          const ctxStart = Math.max(0, start - 22);
-          const ctxEnd = Math.min(line.text.length, end + 22);
-          const context =
-            (ctxStart > 0 ? '…' : '') +
-            line.text.slice(ctxStart, ctxEnd).trim() +
-            (ctxEnd < line.text.length ? '…' : '');
-
-          matches.push({
-            id: `m-${pageIndex}-${matchCounter++}`,
-            pageIndex,
-            text: m[0],
-            context,
-            rect: padded
-          });
+      lines.forEach((_line, i) => {
+        for (const m of texts[i].matchAll(re)) {
+          if (m[0].length > 0) push(i, m.index, m.index + m[0].length);
         }
-      }
+        // A phrase that wraps onto the next line: one match for its part on each line.
+        if (!mayWrap || i + 1 >= lines.length) return;
+        const head = texts[i].trimEnd();
+        const next = texts[i + 1];
+        const indent = next.length - next.trimStart().length;
+        for (const m of `${head} ${next.trimStart()}`.matchAll(re)) {
+          const end = m.index + m[0].length;
+          if (m.index >= head.length || end <= head.length + 1) continue;
+          push(i, m.index, head.length);
+          push(i + 1, indent, indent + end - head.length - 1);
+        }
+      });
     }
 
     return matches;
   }
 
   /**
-   * Permanently burns staged Blackout redactions, Erase redactions, and Text Edits
-   * into the PDF via MuPDF's native redaction + FreeText baking pipeline.
+   * Burns staged Blackout and Erase marks and text edits into the PDF, in two steps:
+   *
+   * 1. Strip: everything under the marks is removed and the file is saved, reopened
+   *    and checked, before anything is drawn. The check therefore covers labelled
+   *    boxes too, whose own words would otherwise hide what was left beneath them.
+   * 2. Draw: boxes, labels and new text go on top and are baked into the pages.
    */
   applyEditsAndRedactions(
     redactions: RedactionMark[],
     textEdits: TextEditItem[],
     sanitize?: SanitizeOptions
   ): { summary: DocumentSummary; bytes: Uint8Array; verification: VerificationReport } {
-    const doc = this.requireDoc();
-    const pageCount = doc.countPages();
+    return this.atomically(() => {
+      const pageCount = this.requireDoc().countPages();
+      const onPage = (item: { pageIndex: number }) => item.pageIndex >= 0 && item.pageIndex < pageCount;
+      const marks = redactions.filter(onPage);
+      const edits = textEdits.filter(onPage).map((e) => this.onOldLine(e));
+      const terms = new Set(marks.flatMap((m) => (m.matchedText?.trim() ? [m.matchedText.trim()] : [])));
 
-    // Group operations by page
-    const redactionsByPage = new Map<number, RedactionMark[]>();
-    for (const r of redactions) {
-      if (r.pageIndex < 0 || r.pageIndex >= pageCount) continue;
-      const list = redactionsByPage.get(r.pageIndex) ?? [];
-      list.push(r);
-      redactionsByPage.set(r.pageIndex, list);
-    }
+      this.stripContent(this.requireDoc(), marks, edits, terms);
+      if (sanitize) this.applySanitizationInPlace(this.requireDoc(), sanitize);
+      this.commitAndReload(this.requireDoc());
+      const leaks = this.findLeaks(marks);
 
-    const editsByPage = new Map<number, TextEditItem[]>();
-    for (const e of textEdits) {
-      if (e.pageIndex < 0 || e.pageIndex >= pageCount) continue;
-      const list = editsByPage.get(e.pageIndex) ?? [];
-      list.push(e);
-      editsByPage.set(e.pageIndex, list);
-    }
+      // Opened afresh, as the check above left pages loaded with their comments.
+      this.drawOverlays(this.mupdf.Document.openDocument(this.currentBytes, 'application/pdf').asPDF()!, marks, edits);
+      const bytes = this.commitAndReload(this.requireDoc());
+      const verification = this.report(marks, terms, leaks, sanitize);
+      return { summary: this.getSummary(), bytes, verification };
+    });
+  }
 
-    for (let p = 0; p < pageCount; p++) {
-      const pageRedactions = redactionsByPage.get(p) ?? [];
-      const pageEdits = editsByPage.get(p) ?? [];
-      if (pageRedactions.length === 0 && pageEdits.length === 0) continue;
+  /** Sets a replacement on the line its old words stood on. */
+  private onOldLine(edit: TextEditItem): TextEditItem {
+    if (edit.kind !== 'replace' || !edit.originalRect) return edit;
+    const area = normalizeRect(edit.originalRect);
+    const { lines } = this.walkPageStructure(this.requireDoc().loadPage(edit.pageIndex), edit.pageIndex);
+    const old = lines.flatMap((l) => l.chars).filter((c) => c.ch.trim().length > 0 && rectCenterInside(c.rect, area));
+    // Words set at an angle have no one line to stand on: the box stays where it was put.
+    if (old.length === 0 || old.some((c) => Math.abs(c.origin[1] - old[0].origin[1]) > 1)) return edit;
+    const [x, y] = old[0].origin;
+    // MuPDF sets the first line of a text box 0.8 of the size below its top, in all three fonts.
+    const top = y - edit.fontSize * 0.8;
+    const rect = normalizeRect(edit.rect);
+    return { ...edit, rect: [x, top, x + rect[2] - rect[0], top + rect[3] - rect[1]] };
+  }
+
+  /** Removes what is under every mark, and the old words of replaced lines. Adds the words it removed to `terms`. */
+  private stripContent(doc: MuPdfNamespace.PDFDocument, marks: RedactionMark[], edits: TextEditItem[], terms: Set<string>): void {
+    const P = this.mupdf.PDFPage;
+    const touched = new Set<number>();
+
+    for (let p = 0; p < doc.countPages(); p++) {
+      const pageMarks = marks.filter((m) => m.pageIndex === p);
+      const replaced = edits.filter((e) => e.pageIndex === p && e.kind === 'replace' && e.originalRect);
+      if (pageMarks.length === 0 && replaced.length === 0) continue;
+      touched.add(p);
 
       const page = doc.loadPage(p);
-
-      // 1. Apply TRUE ERASE redactions AND replace-text original glyph erasures (black_boxes = false)
-      const erases = pageRedactions.filter((r) => r.mode === 'erase');
-      const textReplacements = pageEdits.filter((e) => e.kind === 'replace' && e.originalRect);
-
-      if (erases.length > 0 || textReplacements.length > 0) {
-        for (const item of erases) {
+      const { lines } = this.walkPageStructure(page, p);
+      const redact = (rects: PdfRect[], image: number, lineArt: number, text: number) => {
+        if (rects.length === 0) return;
+        for (const rect of rects) {
           const annot = page.createAnnotation('Redact');
-          annot.setRect(normalizeRect(item.rect));
+          annot.setRect(normalizeRect(rect));
           annot.update();
         }
-        for (const rep of textReplacements) {
-          if (!rep.originalRect) continue;
-          const annot = page.createAnnotation('Redact');
-          annot.setRect(normalizeRect(rep.originalRect));
-          annot.update();
-        }
-        page.applyRedactions(
-          false,
-          this.mupdf.PDFPage.REDACT_IMAGE_PIXELS,
-          this.mupdf.PDFPage.REDACT_LINE_ART_REMOVE_IF_TOUCHED,
-          this.mupdf.PDFPage.REDACT_TEXT_REMOVE
-        );
-      }
+        page.applyRedactions(false, image, lineArt, text);
+      };
 
-      // 2. Apply TRUE BLACKOUT redactions (strips underlying text, images, and vector art)
-      const blackouts = pageRedactions.filter((r) => r.mode === 'blackout');
-      if (blackouts.length > 0) {
-        // First strip underlying content with black_boxes = false if custom color/label is requested,
-        // or true for pure black. Using black_boxes = false + baked Square/FreeText guarantees exact
-        // custom fill color + crisp centered exemption labels while still executing full MuPDF content stripping!
-        // For pure black with no label, MuPDF's native black_boxes = true paints solid black directly.
-        const pureBlack = blackouts.filter((b) => b.colorHex.toUpperCase() === '#000000' && !b.label.trim());
-        const styledBlackouts = blackouts.filter((b) => b.colorHex.toUpperCase() !== '#000000' || b.label.trim().length > 0);
-
-        if (pureBlack.length > 0) {
-          for (const item of pureBlack) {
-            const annot = page.createAnnotation('Redact');
-            annot.setRect(normalizeRect(item.rect));
-            annot.update();
-          }
-          page.applyRedactions(
-            true,
-            this.mupdf.PDFPage.REDACT_IMAGE_PIXELS,
-            this.mupdf.PDFPage.REDACT_LINE_ART_REMOVE_IF_TOUCHED,
-            this.mupdf.PDFPage.REDACT_TEXT_REMOVE
-          );
-        }
-
-        if (styledBlackouts.length > 0) {
-          for (const item of styledBlackouts) {
-            const annot = page.createAnnotation('Redact');
-            annot.setRect(normalizeRect(item.rect));
-            annot.update();
-          }
-          page.applyRedactions(
-            false,
-            this.mupdf.PDFPage.REDACT_IMAGE_PIXELS,
-            this.mupdf.PDFPage.REDACT_LINE_ART_REMOVE_IF_TOUCHED,
-            this.mupdf.PDFPage.REDACT_TEXT_REMOVE
-          );
-
-          for (const item of styledBlackouts) {
-            const rect = normalizeRect(item.rect);
-            const fillRgb = hexToRgbUnit(item.colorHex);
-            const labelText = item.label.trim();
-            const boxHeight = Math.max(8, rect[3] - rect[1]);
-            const fontSize = Math.max(7, Math.min(11, boxHeight * 0.58));
-
-            const ft = page.createAnnotation('FreeText');
-            ft.setRect(rect);
-            ft.setColor(fillRgb);
-            ft.setBorderWidth(0);
-            ft.setDefaultAppearance('Helv', fontSize, [1, 1, 1]);
-            ft.setQuadding(1);
-            ft.setContents(labelText || ' ');
-            ft.update();
-          }
+      // Drawn regions: remember their words, to look for them in the file's hidden data afterwards.
+      const drawn = pageMarks.filter((m) => !m.textRects?.length);
+      for (const m of drawn) {
+        const rect = normalizeRect(m.rect);
+        for (const line of lines) {
+          const words = line.chars.filter((c) => rectCenterInside(c.rect, rect)).map((c) => c.ch).join('').trim();
+          if (words.length >= 4) terms.add(words);
         }
       }
 
-      // 3. Place new/replacement text via FreeText annotations (baked permanently below)
-      for (const edit of pageEdits) {
-        if (!edit.text.trim()) continue;
-        const rect = normalizeRect(edit.rect);
+      // Comments, links and form fields under a mark hold text of their own, which MuPDF's redaction leaves in the file.
+      if (pageMarks.length > 0) this.removeAnnotationsUnder(doc, page, pageMarks);
+
+      // A replaced line loses its letters only: a picture or a coloured panel behind it stays.
+      const oldLetters = replaced.flatMap((e) => {
+        const area = normalizeRect(e.originalRect!);
+        return glyphCores(lines.flatMap((l) => l.chars).filter((c) => c.ch.trim().length > 0 && rectCenterInside(c.rect, area)));
+      });
+      redact(oldLetters, P.REDACT_IMAGE_NONE, P.REDACT_LINE_ART_NONE, P.REDACT_TEXT_REMOVE);
+
+      // A match found by search knows its letters. Removing by those, rather than by the whole box, keeps the
+      // neighbouring letters and the lines above and below, whose boxes overlap it when lines are set close.
+      const found = pageMarks.filter((m) => m.textRects?.length);
+      redact(found.map((m) => m.rect), P.REDACT_IMAGE_PIXELS, P.REDACT_LINE_ART_REMOVE_IF_TOUCHED, P.REDACT_TEXT_NONE);
+      redact(found.flatMap((m) => m.textRects!), P.REDACT_IMAGE_NONE, P.REDACT_LINE_ART_NONE, P.REDACT_TEXT_REMOVE);
+
+      // A drawn region loses everything it touches.
+      redact(drawn.map((m) => m.rect), P.REDACT_IMAGE_PIXELS, P.REDACT_LINE_ART_REMOVE_IF_TOUCHED, P.REDACT_TEXT_REMOVE);
+    }
+
+    if (touched.size > 0) purgeAlternateText(doc, touched);
+  }
+
+  private removeAnnotationsUnder(doc: MuPdfNamespace.PDFDocument, page: MuPdfNamespace.PDFPage, marks: RedactionMark[]): void {
+    const areas = marks.map((m) => normalizeRect(m.rect));
+    const hit = (b: PdfRect) => areas.some((r) => rectsOverlap(normalizeRect(b), r));
+    for (const annot of page.getAnnotations()) {
+      if (hit(annot.getBounds() as PdfRect)) page.deleteAnnotation(annot);
+    }
+    const fields = page.getWidgets().filter((w) => hit(w.getBounds() as PdfRect)).map((w) => w.getObject());
+    if (fields.length > 0) removeWidgets(doc, page.getObject(), fields);
+  }
+
+  /** Draws the boxes, their labels and the new text, and bakes them into the pages. */
+  private drawOverlays(doc: MuPdfNamespace.PDFDocument, marks: RedactionMark[], edits: TextEditItem[]): void {
+    this.doc = doc;
+    const boxes = marks.filter((m) => m.mode === 'blackout');
+    const texts = edits.filter((e) => e.text.trim());
+    if (boxes.length === 0 && texts.length === 0) return;
+
+    // bake() flattens every annotation in the file, so the document's own comments are set aside meanwhile.
+    const pageObjects = Array.from({ length: doc.countPages() }, (_, i) => doc.findPage(i));
+    const setAside = pageObjects.map((obj) => {
+      const annots = obj.get('Annots');
+      if (annots.isNull()) return null;
+      obj.delete('Annots');
+      return annots;
+    });
+
+    // The font the labels are set in, to fit each label inside its box.
+    const labelFont = new this.mupdf.Font('Helvetica');
+    for (let p = 0; p < pageObjects.length; p++) {
+      const pageBoxes = boxes.filter((b) => b.pageIndex === p);
+      const pageTexts = texts.filter((t) => t.pageIndex === p);
+      if (pageBoxes.length === 0 && pageTexts.length === 0) continue;
+      const page = doc.loadPage(p);
+      const bounds = page.getBounds();
+
+      for (const box of pageBoxes) {
+        const rect = normalizeRect(box.rect);
+        const label = box.label.trim();
+        const width = label ? measure(labelFont, label) : 0;
+        const size = label ? Math.min(11, (rect[3] - rect[1]) * 0.58, (rect[2] - rect[0] - 4) / width) : 0;
         const ft = page.createAnnotation('FreeText');
-        // Ensure enough height so FreeText doesn't clip descenders
-        const minHeight = Math.max(rect[3] - rect[1], edit.fontSize * 1.45);
-        ft.setRect([rect[0], rect[1], Math.max(rect[2], rect[0] + 40), rect[1] + minHeight]);
+        ft.setRect(rect);
+        ft.setColor(hexToRgbUnit(box.colorHex));
+        ft.setBorderWidth(0);
+        ft.setDefaultAppearance('Helv', Math.max(3, size), [1, 1, 1]);
+        ft.setQuadding(1);
+        // A label too small to read is left off rather than cut short.
+        ft.setContents(size >= 3 ? label : ' ');
+        ft.update();
+      }
+
+      for (const edit of pageTexts) {
+        const font = new this.mupdf.Font(BASE_FONTS[edit.font]);
+        const ft = page.createAnnotation('FreeText');
+        ft.setRect(fitTextBox(edit, font, bounds[2] - bounds[0], bounds[3] - bounds[1]));
         ft.setContents(edit.text);
         ft.setDefaultAppearance(edit.font, edit.fontSize, hexToRgbUnit(edit.colorHex));
         ft.setBorderWidth(0);
@@ -474,18 +536,10 @@ export class MuPdfCore {
       }
     }
 
-    // Bake all newly placed FreeText/Square redaction labels & text edits permanently into PDF content streams
-    if (textEdits.length > 0 || redactions.some((r) => r.mode === 'blackout' && (r.colorHex.toUpperCase() !== '#000000' || r.label.trim().length > 0))) {
-      doc.bake(true, false);
-    }
-
-    if (sanitize) {
-      this.applySanitizationInPlace(doc, sanitize);
-    }
-
-    const savedBytes = this.commitAndReload(doc);
-    const verification = this.verifyRedactions(redactions, sanitize);
-    return { summary: this.getSummary(), bytes: savedBytes, verification };
+    doc.bake(true, false);
+    setAside.forEach((annots, i) => {
+      if (annots) pageObjects[i].put('Annots', annots);
+    });
   }
 
   /**
@@ -493,75 +547,93 @@ export class MuPdfCore {
    */
   rotatePage(pageIndex: number, deltaDegrees: 90 | -90): { summary: DocumentSummary; bytes: Uint8Array } {
     const doc = this.requireDoc();
-    const page = doc.loadPage(pageIndex);
-    const pageObj = page.getObject();
-    const rotObj = pageObj.getInheritable('Rotate');
-    const current = rotObj && !rotObj.isNull() ? rotObj.asNumber() : 0;
-    const next = (((current + deltaDegrees) % 360) + 360) % 360;
-    pageObj.put('Rotate', doc.newInteger(next));
-    const bytes = this.commitAndReload(doc);
-    return { summary: this.getSummary(), bytes };
+    return this.atomically(() => {
+      const page = doc.loadPage(pageIndex);
+      const pageObj = page.getObject();
+      const rotObj = pageObj.getInheritable('Rotate');
+      const current = rotObj && !rotObj.isNull() ? rotObj.asNumber() : 0;
+      const next = (((current + deltaDegrees) % 360) + 360) % 360;
+      pageObj.put('Rotate', doc.newInteger(next));
+      const bytes = this.commitAndReload(doc);
+      return { summary: this.getSummary(), bytes };
+    });
   }
 
   reorderPages(newOrder: number[]): { summary: DocumentSummary; bytes: Uint8Array } {
     const doc = this.requireDoc();
-    if (newOrder.length === 0) {
-      throw new Error('A PDF document must keep at least one page.');
-    }
-    doc.rearrangePages(newOrder);
-    const bytes = this.commitAndReload(doc);
-    return { summary: this.getSummary(), bytes };
+    return this.atomically(() => {
+      if (newOrder.length === 0) {
+        throw new Error('A PDF document must keep at least one page.');
+      }
+      doc.rearrangePages(newOrder);
+      const bytes = this.commitAndReload(doc);
+      return { summary: this.getSummary(), bytes };
+    });
   }
 
   deletePage(pageIndex: number): { summary: DocumentSummary; bytes: Uint8Array } {
     const doc = this.requireDoc();
-    if (doc.countPages() <= 1) {
-      throw new Error('Cannot delete the only remaining page.');
-    }
-    doc.deletePage(pageIndex);
-    const bytes = this.commitAndReload(doc);
-    return { summary: this.getSummary(), bytes };
+    return this.atomically(() => {
+      if (doc.countPages() <= 1) {
+        throw new Error('Cannot delete the only remaining page.');
+      }
+      const removed = doc.findPage(pageIndex);
+      purgeAlternateText(doc, new Set([pageIndex]));
+      doc.deletePage(pageIndex);
+      // Bookmarks or accessibility tags can still point at the page, which would keep all of it in the file.
+      const stillUsed = Array.from({ length: doc.countPages() }, (_, i) => doc.findPage(i).asIndirect()).includes(removed.asIndirect());
+      if (!stillUsed) {
+        for (const key of ['Contents', 'Resources', 'Annots', 'Thumb', 'Metadata', 'PieceInfo', 'AA', 'B', 'AF']) removed.delete(key);
+      }
+      const bytes = this.commitAndReload(doc);
+      return { summary: this.getSummary(), bytes };
+    });
   }
 
   duplicatePage(pageIndex: number): { summary: DocumentSummary; bytes: Uint8Array } {
     const doc = this.requireDoc();
-    const count = doc.countPages();
-    const order: number[] = [];
-    for (let i = 0; i < count; i++) {
-      order.push(i);
-      if (i === pageIndex) order.push(i);
-    }
-    doc.rearrangePages(order);
-    const bytes = this.commitAndReload(doc);
-    return { summary: this.getSummary(), bytes };
+    return this.atomically(() => {
+      // Copied from a second reading of the file: listing a page twice would leave both places sharing one page,
+      // so that turning or redacting either changed the other.
+      const source = this.mupdf.Document.openDocument(this.commitAndReload(doc), 'application/pdf').asPDF()!;
+      const target = this.requireDoc();
+      target.graftPage(pageIndex + 1, source, pageIndex);
+      const bytes = this.commitAndReload(target);
+      return { summary: this.getSummary(), bytes };
+    });
   }
 
   insertBlankPage(afterIndex: number): { summary: DocumentSummary; bytes: Uint8Array } {
     const doc = this.requireDoc();
-    const refIndex = Math.max(0, Math.min(afterIndex, doc.countPages() - 1));
-    const bounds = doc.loadPage(refIndex).getBounds();
-    const width = Math.max(100, bounds[2] - bounds[0]);
-    const height = Math.max(100, bounds[3] - bounds[1]);
-    const blankObj = doc.addPage([0, 0, width, height], 0, doc.newDictionary(), '');
-    doc.insertPage(afterIndex + 1, blankObj);
-    const bytes = this.commitAndReload(doc);
-    return { summary: this.getSummary(), bytes };
+    return this.atomically(() => {
+      const refIndex = Math.max(0, Math.min(afterIndex, doc.countPages() - 1));
+      const bounds = doc.loadPage(refIndex).getBounds();
+      const width = Math.max(100, bounds[2] - bounds[0]);
+      const height = Math.max(100, bounds[3] - bounds[1]);
+      const blankObj = doc.addPage([0, 0, width, height], 0, doc.newDictionary(), '');
+      doc.insertPage(afterIndex + 1, blankObj);
+      const bytes = this.commitAndReload(doc);
+      return { summary: this.getSummary(), bytes };
+    });
   }
 
   mergePdfBytes(otherBytes: Uint8Array, insertAt?: number): { summary: DocumentSummary; bytes: Uint8Array; addedPages: number } {
     const doc = this.requireDoc();
-    const srcRaw = this.mupdf.Document.openDocument(new Uint8Array(otherBytes), 'application/pdf');
-    const srcPdf = srcRaw.asPDF();
-    if (!srcPdf) {
-      throw new Error('The file to merge is not a valid PDF.');
-    }
-    const srcCount = srcPdf.countPages();
-    const target = insertAt !== undefined ? insertAt : doc.countPages();
-    for (let i = 0; i < srcCount; i++) {
-      doc.graftPage(target + i, srcPdf, i);
-    }
-    const bytes = this.commitAndReload(doc);
-    return { summary: this.getSummary(), bytes, addedPages: srcCount };
+    return this.atomically(() => {
+      const srcRaw = this.mupdf.Document.openDocument(new Uint8Array(otherBytes), 'application/pdf');
+      const srcPdf = srcRaw.asPDF();
+      if (!srcPdf) {
+        throw new Error('The file to merge is not a valid PDF.');
+      }
+      assertReadable(srcRaw);
+      const srcCount = srcPdf.countPages();
+      const target = insertAt !== undefined ? insertAt : doc.countPages();
+      for (let i = 0; i < srcCount; i++) {
+        doc.graftPage(target + i, srcPdf, i);
+      }
+      const bytes = this.commitAndReload(doc);
+      return { summary: this.getSummary(), bytes, addedPages: srcCount };
+    });
   }
 
   extractPages(pageIndices: number[]): Uint8Array {
@@ -613,6 +685,10 @@ export class MuPdfCore {
     const outlinesObj = root && !root.isNull() ? root.get('Outlines') : null;
     const hasOutlines = Boolean(outlinesObj && !outlinesObj.isNull());
 
+    // Attachments can also hang off the document itself (as in PDF/A-3 invoices), outside the list of names.
+    const associated = root && !root.isNull() ? root.get('AF') : null;
+    if (associated && associated.isArray()) embeddedFileCount = Math.max(embeddedFileCount, associated.length);
+
     let hasJavaScript = false;
     if (root && !root.isNull()) {
       const openAction = root.get('OpenAction');
@@ -652,28 +728,32 @@ export class MuPdfCore {
     bytes: Uint8Array;
   } {
     const doc = this.requireDoc();
-    const map: Array<[keyof typeof fields, string]> = [
-      ['title', 'info:Title'],
-      ['author', 'info:Author'],
-      ['subject', 'info:Subject'],
-      ['keywords', 'info:Keywords'],
-      ['creator', 'info:Creator'],
-      ['producer', 'info:Producer']
-    ];
-    for (const [prop, key] of map) {
-      if (fields[prop] !== undefined) {
-        doc.setMetaData(key, fields[prop] ?? '');
+    return this.atomically(() => {
+      const map: Array<[keyof typeof fields, string]> = [
+        ['title', 'info:Title'],
+        ['author', 'info:Author'],
+        ['subject', 'info:Subject'],
+        ['keywords', 'info:Keywords'],
+        ['creator', 'info:Creator'],
+        ['producer', 'info:Producer']
+      ];
+      for (const [prop, key] of map) {
+        if (fields[prop] !== undefined) {
+          doc.setMetaData(key, fields[prop] ?? '');
+        }
       }
-    }
-    const bytes = this.commitAndReload(doc);
-    return { summary: this.getSummary(), bytes };
+      const bytes = this.commitAndReload(doc);
+      return { summary: this.getSummary(), bytes };
+    });
   }
 
   scrubMetadata(options: SanitizeOptions = DEFAULT_SANITIZE_OPTIONS): { summary: DocumentSummary; bytes: Uint8Array } {
     const doc = this.requireDoc();
-    this.applySanitizationInPlace(doc, options);
-    const bytes = this.commitAndReload(doc);
-    return { summary: this.getSummary(), bytes };
+    return this.atomically(() => {
+      this.applySanitizationInPlace(doc, options);
+      const bytes = this.commitAndReload(doc);
+      return { summary: this.getSummary(), bytes };
+    });
   }
 
   private applySanitizationInPlace(doc: MuPdfNamespace.PDFDocument, options: SanitizeOptions): void {
@@ -692,105 +772,110 @@ export class MuPdfCore {
       trailer.delete('Info');
     }
 
-    if (root && !root.isNull()) {
+    // Form fields are flattened: what they show stays on the page, and the fields and their hidden values go.
+    if (options.scrubFormFields) {
+      doc.bake(false, true);
+      for (let i = 0; i < doc.countPages(); i++) {
+        const obj = doc.findPage(i);
+        const widgets = listOf(obj.get('Annots')).filter((a) => nameOf(a.get('Subtype')) === 'Widget');
+        if (widgets.length > 0) removeWidgets(doc, obj, widgets);
+      }
+      root.delete('AcroForm');
+    }
+
+    if (options.scrubAnnotations || options.scrubEmbeddedFiles) {
+      for (let i = 0; i < doc.countPages(); i++) {
+        const obj = doc.findPage(i);
+        const annots = listOf(obj.get('Annots'));
+        const kept = annots.filter((a) => {
+          const type = nameOf(a.get('Subtype'));
+          if (type === 'Widget') return true;
+          return !options.scrubAnnotations && type !== 'FileAttachment';
+        });
+        if (kept.length !== annots.length) setAnnots(doc, obj, kept);
+      }
+    }
+
+    if (options.scrubXmp) root.delete('Metadata');
+    if (options.scrubOutlines) root.delete('Outlines');
+    if (options.scrubJavaScript) root.delete('OpenAction');
+    const names = root.get('Names');
+    if (names.isDictionary()) {
+      if (options.scrubJavaScript) names.delete('JavaScript');
+      if (options.scrubEmbeddedFiles) names.delete('EmbeddedFiles');
+    }
+
+    // The same kinds of data can hang off any page, picture or font, not only the document.
+    forEachDictionary(doc, (dict) => {
+      // Not in a list of resources, where the same letters may be the name of a font.
+      if (!['Type', 'Subtype', 'S', 'FT'].some((key) => dict.get(key).isName())) return;
       if (options.scrubXmp) {
-        root.delete('Metadata');
-      }
-      if (options.scrubOutlines) {
-        root.delete('Outlines');
-      }
-      if (options.scrubFormFields) {
-        root.delete('AcroForm');
-      }
-      if (options.scrubJavaScript) {
-        root.delete('OpenAction');
-        root.delete('AA');
-        const names = root.get('Names');
-        if (names && !names.isNull()) {
-          names.delete('JavaScript');
-        }
+        dict.delete('Metadata');
+        dict.delete('PieceInfo');
       }
       if (options.scrubEmbeddedFiles) {
-        const names = root.get('Names');
-        if (names && !names.isNull()) {
-          names.delete('EmbeddedFiles');
-        }
+        dict.delete('AF');
+        dict.delete('EF');
       }
-    }
-
-    if (options.scrubAnnotations) {
-      const count = doc.countPages();
-      for (let i = 0; i < count; i++) {
-        const page = doc.loadPage(i);
-        const annots = page.getAnnotations();
-        for (const a of annots) {
-          page.deleteAnnotation(a);
-        }
-        page.getObject().delete('Annots');
+      if (options.scrubJavaScript) {
+        dict.delete('AA');
+        dict.delete('JS');
       }
-    }
+    });
   }
 
-  private verifyRedactions(redactions: RedactionMark[], sanitize?: SanitizeOptions): VerificationReport {
+  /** Marks that still have letters under them, in the stripped and reopened file. */
+  private findLeaks(marks: RedactionMark[]): RedactionMark[] {
     const doc = this.requireDoc();
-    const leakedTerms: string[] = [];
-    const checkedTermSet = new Set<string>();
-
-    // Check search-sourced terms
-    for (const r of redactions) {
-      if (r.matchedText && r.matchedText.trim().length > 0) {
-        const term = r.matchedText.trim();
-        const key = `${r.pageIndex}::${term}`;
-        if (checkedTermSet.has(key)) continue;
-        checkedTermSet.add(key);
-
-        if (r.pageIndex < doc.countPages()) {
-          const pageText = doc.loadPage(r.pageIndex).toStructuredText('preserve-whitespace').asText();
-          if (pageText.includes(term)) {
-            // Confirm whether any remaining occurrence overlaps the redacted rectangle
-            const { lines } = this.walkPageStructure(doc.loadPage(r.pageIndex), r.pageIndex);
-            const stillInside = lines.some(
-              (line) => line.text.includes(term) && rectsOverlap(line.rect, shrinkRect(r.rect, 1))
-            );
-            if (stillInside) {
-              leakedTerms.push(term);
-            }
-          }
-        }
+    const linesOf = new Map<number, LineEntry[]>();
+    return marks.filter((mark) => {
+      if (!linesOf.has(mark.pageIndex)) {
+        linesOf.set(mark.pageIndex, this.walkPageStructure(doc.loadPage(mark.pageIndex), mark.pageIndex).lines);
       }
-    }
+      const areas = mark.textRects?.length ? mark.textRects : [shrinkRect(mark.rect, 2)];
+      return linesOf.get(mark.pageIndex)!.some((line) =>
+        line.chars.some((c) => c.ch.trim().length > 0 && areas.some((area) => rectCenterInside(c.rect, area)))
+      );
+    });
+  }
 
-    // Check geometric overlap for all redacted regions
-    let leakedRegions = 0;
-    for (const r of redactions) {
-      if (r.pageIndex >= doc.countPages()) continue;
-      // Skip label text intentionally burned on top of styled blackouts
-      if (r.mode === 'blackout' && r.label.trim().length > 0) continue;
-      const page = doc.loadPage(r.pageIndex);
-      const { lines } = this.walkPageStructure(page, r.pageIndex);
-      const inner = shrinkRect(r.rect, 2);
-      const charInside = lines.some((l) => l.chars.some((c) => c.ch.trim().length > 0 && rectCenterInside(c.rect, inner)));
-      if (charInside) {
-        leakedRegions++;
-      }
-    }
-
+  private report(marks: RedactionMark[], terms: Set<string>, leaks: RedactionMark[], sanitize?: SanitizeOptions): VerificationReport {
     const meta = this.inspectMetadata();
     const metadataClean = sanitize
-      ? (!sanitize.scrubInfo || (!meta.title && !meta.author && !meta.subject && !meta.keywords && !meta.creator)) &&
+      ? (!sanitize.scrubInfo || (!meta.title && !meta.author && !meta.subject && !meta.keywords && !meta.creator && !meta.producer)) &&
         (!sanitize.scrubXmp || !meta.hasXmp)
       : true;
-
+    const hiddenTerms = this.findInHiddenData([...terms]);
     return {
-      verified: leakedTerms.length === 0 && leakedRegions === 0 && metadataClean,
-      checkedTerms: checkedTermSet.size,
-      leakedTerms,
-      checkedRegions: redactions.length,
-      leakedRegions,
+      verified: leaks.length === 0 && hiddenTerms.length === 0 && metadataClean,
+      checkedTerms: terms.size,
+      leakedTerms: [...new Set(leaks.flatMap((m) => (m.matchedText ? [m.matchedText] : [])))],
+      hiddenTerms,
+      checkedRegions: marks.length,
+      leakedRegions: leaks.length,
       metadataClean,
       outputByteLength: this.currentBytes.byteLength,
       sha256: ''
     };
+  }
+
+  /** Which of these words are still in the file's hidden data: its details, bookmarks, comments, fields or tags. */
+  private findInHiddenData(terms: string[]): string[] {
+    if (terms.length === 0) return [];
+    const doc = this.requireDoc();
+    const held: string[] = [];
+    forEachDictionary(
+      doc,
+      (dict) => {
+        const isXml = dict.isStream() && nameOf(dict.get('Subtype')) === 'XML';
+        if (isXml) held.push(new TextDecoder().decode(dict.readStream().asUint8Array()));
+      },
+      // Dates apart, whose digits would match many a short number.
+      (text) => /^D:\d{4}/.test(text) || held.push(text)
+    );
+    const haystack = normaliseText(held.join('\n'));
+    // As whole words, so that a short term does not match the inside of a longer one.
+    return terms.filter((t) => new RegExp(`(?<![\\p{L}\\p{N}])${escapeRegExp(normaliseText(t))}(?![\\p{L}\\p{N}])`, 'iu').test(haystack));
   }
 
   private commitAndReload(doc: MuPdfNamespace.PDFDocument): Uint8Array {
@@ -829,14 +914,15 @@ export class MuPdfCore {
         currentRect = [bbox[0], bbox[1], bbox[2], bbox[3]];
         capturedLineMeta = false;
       },
-      onChar: (c, _origin, font, size, quad, color) => {
+      onChar: (c, origin, font, size, quad, color) => {
         const rect: PdfRect = [
           Math.min(quad[0], quad[2], quad[4], quad[6]),
           Math.min(quad[1], quad[3], quad[5], quad[7]),
           Math.max(quad[0], quad[2], quad[4], quad[6]),
           Math.max(quad[1], quad[3], quad[5], quad[7])
         ];
-        currentChars.push({ ch: c, rect });
+        // One entry for each UTF-16 unit, so that places in the line's text are places in this list.
+        for (let i = 0; i < c.length; i++) currentChars.push({ ch: c[i], rect, origin: [origin[0], origin[1]] });
         if (!capturedLineMeta && c.trim().length > 0) {
           capturedLineMeta = true;
           currentFontSize = Math.round(size * 10) / 10;
@@ -874,6 +960,236 @@ export class MuPdfCore {
     }
     return this.doc;
   }
+}
+
+const BASE_FONTS: Record<TextEditItem['font'], string> = { Helv: 'Helvetica', TiRo: 'Times-Roman', Cour: 'Courier' };
+
+function assertReadable(doc: MuPdfNamespace.Document): void {
+  if (doc.needsPassword()) {
+    throw new Error('This PDF needs a password to open. Save a copy without the password, then open that.');
+  }
+}
+
+/** Special spaces and hyphens as plain ones, one for one, so that places in the text do not move. */
+function normaliseText(text: string): string {
+  return text.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, ' ').replace(/[\u2010\u2011]/g, '-');
+}
+
+/** The middle of each letter's box: enough for MuPDF to remove that letter, too little to touch those around it. */
+function glyphCores(chars: CharEntry[]): PdfRect[] {
+  return chars.map(({ rect: [x0, y0, x1, y1] }) => {
+    const dx = (x1 - x0) * 0.35;
+    const dy = (y1 - y0) * 0.35;
+    return [x0 + dx, y0 + dy, x1 - dx, y1 - dy];
+  });
+}
+
+/** A text's width at one point, in a base font (about half an em for a letter the font lacks). */
+function measure(font: MuPdfNamespace.Font, text: string): number {
+  let width = 0;
+  for (const ch of text) {
+    const glyph = font.encodeCharacter(ch.codePointAt(0)!);
+    width += glyph > 0 ? font.advanceGlyph(glyph, 0) : ch.codePointAt(0)! > 0x2e80 ? 1 : 0.6;
+  }
+  return width;
+}
+
+/** A box wide and tall enough for all of an edit's text: anything outside it would be cut off without a word. */
+function fitTextBox(edit: TextEditItem, font: MuPdfNamespace.Font, pageWidth: number, pageHeight: number): PdfRect {
+  const rect = normalizeRect(edit.rect);
+  const size = edit.fontSize;
+  const slack = size * 0.5;
+  const lines = edit.text.split('\n');
+  const longest = Math.max(...lines.map((l) => measure(font, l))) * size + slack;
+  const room = Math.max(size * 4, pageWidth - rect[0] - 8);
+  const width = Math.min(Math.max(rect[2] - rect[0], longest), room);
+
+  // How many lines it takes once wrapped, word by word; a word longer than a line is broken.
+  let count = 0;
+  for (const line of lines) {
+    let used = 0;
+    count++;
+    for (const word of line.split(/(?<=\s)/)) {
+      const w = measure(font, word) * size;
+      if (used > 0 && used + w > width - slack) {
+        count++;
+        used = 0;
+      }
+      count += Math.floor(w / (width - slack));
+      used += w % (width - slack);
+    }
+  }
+  const height = Math.max(rect[3] - rect[1], count * size * 1.3 + slack);
+  if (height > pageHeight) throw new Error('The text is too long to fit on the page. Shorten it or use a smaller size.');
+  const top = Math.max(0, Math.min(rect[1], pageHeight - height));
+  return [rect[0], top, rect[0] + width, top + height];
+}
+
+function nameOf(obj: MuPdfNamespace.PDFObject): string {
+  return obj.isName() ? obj.asName() : '';
+}
+
+function listOf(obj: MuPdfNamespace.PDFObject): MuPdfNamespace.PDFObject[] {
+  return obj.isArray() ? Array.from({ length: obj.length }, (_, i) => obj.get(i)) : [];
+}
+
+function setAnnots(doc: MuPdfNamespace.PDFDocument, page: MuPdfNamespace.PDFObject, annots: MuPdfNamespace.PDFObject[]): void {
+  if (annots.length === 0) {
+    page.delete('Annots');
+    return;
+  }
+  const list = doc.newArray();
+  annots.forEach((a) => list.push(a));
+  page.put('Annots', list);
+}
+
+/** Takes form fields off a page and out of the form, emptying them in case something else still points at them. */
+function removeWidgets(doc: MuPdfNamespace.PDFDocument, page: MuPdfNamespace.PDFObject, widgets: MuPdfNamespace.PDFObject[]): void {
+  const gone = new Set(widgets.filter((w) => w.isIndirect()).map((w) => w.asIndirect()));
+  setAnnots(doc, page, listOf(page.get('Annots')).filter((a) => !a.isIndirect() || !gone.has(a.asIndirect())));
+  for (const widget of widgets) {
+    // The value may sit on the field above, which several boxes can share: it goes from there too.
+    let field = widget;
+    for (let depth = 0; depth < 16 && field.isDictionary(); depth++) {
+      const parent = field.get('Parent');
+      for (const key of ['V', 'DV', 'RV', 'TU', 'Opt']) field.delete(key);
+      field = parent;
+    }
+    for (const key of ['AP', 'MK', 'AA', 'A']) widget.delete(key);
+  }
+  const form = doc.getTrailer().get('Root').get('AcroForm');
+  if (!form.isDictionary()) return;
+  form.delete('XFA');
+  const fields = doc.newArray();
+  listOf(form.get('Fields')).forEach((f) => {
+    if (!f.isIndirect() || !gone.has(f.asIndirect())) fields.push(f);
+  });
+  form.put('Fields', fields);
+}
+
+/** Visits every dictionary in the file, those inside others included, and optionally every string. */
+function forEachDictionary(
+  doc: MuPdfNamespace.PDFDocument,
+  visit: (dict: MuPdfNamespace.PDFObject) => void,
+  onText?: (text: string) => unknown
+): void {
+  const walk = (obj: MuPdfNamespace.PDFObject, depth: number): void => {
+    if (depth > 32) return;
+    if (obj.isString()) {
+      onText?.(obj.asString());
+      return;
+    }
+    if (!obj.isDictionary() && !obj.isArray()) return;
+    if (obj.isDictionary()) visit(obj);
+    const inner: MuPdfNamespace.PDFObject[] = [];
+    obj.forEach((value) => inner.push(value));
+    for (const value of inner) if (!value.isIndirect()) walk(value, depth + 1);
+  };
+  const count = doc.countObjects();
+  for (let i = 1; i < count; i++) {
+    // By its number, not resolved: MuPDF only knows a stream by that.
+    walk(doc.newIndirect(i), 0);
+  }
+}
+
+const ALTERNATE_TEXT = ['ActualText', 'Alt', 'E'];
+
+/**
+ * Removes the second copy of a page's words that tagged PDFs keep for screen readers and copying: in the page's
+ * own drawing instructions, and in the document's tree of tags. MuPDF's redaction leaves both. The cost is that
+ * these pages lose their descriptions of pictures.
+ */
+function purgeAlternateText(doc: MuPdfNamespace.PDFDocument, pages: Set<number>): void {
+  const done = new Set<number>();
+  const clean = (stream: MuPdfNamespace.PDFObject) => {
+    const before = stream.readStream().asUint8Array();
+    const after = blankAlternateText(before);
+    if (after) stream.writeStream(after);
+  };
+  const cleanResources = (resources: MuPdfNamespace.PDFObject, depth: number) => {
+    if (!resources.isDictionary() || depth > 16) return;
+    const properties = resources.get('Properties');
+    if (properties.isDictionary()) {
+      properties.forEach((p) => {
+        if (p.isDictionary()) ALTERNATE_TEXT.forEach((key) => p.delete(key));
+      });
+    }
+    const forms: MuPdfNamespace.PDFObject[] = [];
+    const xobjects = resources.get('XObject');
+    if (xobjects.isDictionary()) xobjects.forEach((x) => forms.push(x));
+    for (const form of forms) {
+      if (!form.isStream() || nameOf(form.get('Subtype')) !== 'Form' || done.has(form.asIndirect())) continue;
+      done.add(form.asIndirect());
+      clean(form);
+      cleanResources(form.get('Resources'), depth + 1);
+    }
+  };
+
+  const pageIds = new Set<number>();
+  for (const index of pages) {
+    const page = doc.findPage(index);
+    pageIds.add(page.asIndirect());
+    const contents = page.get('Contents');
+    for (const stream of contents.isArray() ? listOf(contents) : [contents]) if (stream.isStream()) clean(stream);
+    cleanResources(page.getInheritable('Resources'), 0);
+  }
+
+  // A tag belongs to a page if it, or anything inside it, says so.
+  const seen = new Set<number>();
+  const visit = (node: MuPdfNamespace.PDFObject, depth: number): boolean => {
+    if (depth > 200) return false;
+    if (node.isArray()) return listOf(node).map((n) => visit(n, depth + 1)).some(Boolean);
+    if (!node.isDictionary()) return false;
+    if (node.isIndirect()) {
+      if (seen.has(node.asIndirect())) return false;
+      seen.add(node.asIndirect());
+    }
+    const pg = node.get('Pg');
+    const own = pg.isIndirect() && pageIds.has(pg.asIndirect());
+    const inside = visit(node.get('K'), depth + 1);
+    if (own || inside) [...ALTERNATE_TEXT, 'T'].forEach((key) => node.delete(key));
+    return own || inside;
+  };
+  const tree = doc.getTrailer().get('Root').get('StructTreeRoot');
+  if (tree.isDictionary()) visit(tree.get('K'), 0);
+}
+
+/**
+ * Empties the /ActualText, /Alt and /E strings in a content stream, or returns null if it has none. It reads
+ * strings, comments and inline pictures as whole pieces, so letters inside them are never taken for a name.
+ */
+function blankAlternateText(source: Uint8Array): Uint8Array | null {
+  const text = new TextDecoder('latin1').decode(source);
+  if (!text.includes('/')) return null;
+  const token = /%[^\r\n]*|\bID\s[\s\S]*?\sEI(?=\s|$)|<<|>>|<[0-9A-Fa-f\s]*>|\/[^\s()<>[\]{}/%]*|\(/g;
+  const cuts: Array<[number, number]> = [];
+  let blankNext = false;
+  for (let m = token.exec(text); m; m = token.exec(text)) {
+    let end = token.lastIndex;
+    const isString = m[0] === '(' || (m[0][0] === '<' && m[0] !== '<<');
+    if (m[0] === '(') {
+      for (let depth = 1; depth > 0 && end < text.length; end++) {
+        if (text[end] === '\\') end++;
+        else if (text[end] === '(') depth++;
+        else if (text[end] === ')') depth--;
+      }
+      token.lastIndex = end;
+    }
+    if (isString && blankNext) cuts.push([m.index, end]);
+    // Names may be written with #xx codes.
+    const name = m[0][0] === '/' ? m[0].slice(1).replace(/#([0-9A-Fa-f]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16))) : '';
+    blankNext = ALTERNATE_TEXT.includes(name);
+  }
+  if (cuts.length === 0) return null;
+
+  // Overwritten in place with spaces: the bytes around them are untouched, whatever their encoding.
+  const out = new Uint8Array(source);
+  for (const [from, to] of cuts) {
+    out.fill(0x20, from, to);
+    out[from] = 0x28;
+    out[from + 1] = 0x29;
+  }
+  return out;
 }
 
 function escapeRegExp(str: string): string {

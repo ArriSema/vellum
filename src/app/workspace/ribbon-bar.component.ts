@@ -1,8 +1,8 @@
-import { ChangeDetectionStrategy, Component, inject, output } from '@angular/core';
+import { ChangeDetectionStrategy, Component, computed, inject, output } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { BLACKOUT_COLORS, EXEMPTION_PRESETS, PdfFontFamily, ToolMode } from '../engine/pdf-models';
 import { PdfStudioService } from '../engine/pdf-worker.service';
-import { IconComponent, IconName } from '../ui/icon.component';
+import { IconComponent, IconName } from '../ui/icon/icon.component';
 import { LogoComponent } from '../ui/logo.component';
 import { ThemeService } from '../ui/theme.service';
 
@@ -15,14 +15,17 @@ interface RibbonTool {
 }
 
 const RIBBON_TOOLS: RibbonTool[] = [
-  { id: 'select', label: 'Select', icon: 'pointer', hint: 'Browse and select staged marks' },
-  { id: 'blackout', label: 'Blackout', icon: 'blackout', hint: 'Strip content and burn solid box', dangerTone: true },
-  { id: 'erase', label: 'Erase', icon: 'erase', hint: 'Strip text & images cleanly with no box', dangerTone: true },
-  { id: 'text', label: 'Edit Text', icon: 'text', hint: 'Click text to replace or click to add' },
-  { id: 'search', label: 'Search', icon: 'search', hint: 'Find text or PII and batch redact' },
-  { id: 'pages', label: 'Pages', icon: 'pages', hint: 'Reorder, rotate, merge, or delete pages' },
-  { id: 'metadata', label: 'Metadata', icon: 'metadata', hint: 'Inspect & scrub hidden PDF metadata' }
+  { id: 'select', label: 'Select', icon: 'arrow_selector_tool', hint: 'Browse and select staged marks' },
+  { id: 'blackout', label: 'Blackout', icon: 'ink_marker', hint: 'Remove what is underneath and leave a solid box', dangerTone: true },
+  { id: 'erase', label: 'Erase', icon: 'ink_eraser', hint: 'Remove what is underneath and leave no box', dangerTone: true },
+  { id: 'text', label: 'Edit text', icon: 'text_fields', hint: 'Click text to replace it, or an empty spot to add some' },
+  { id: 'search', label: 'Search', icon: 'search', hint: 'Find text or personal details and mark them all' },
+  { id: 'pages', label: 'Pages', icon: 'grid_view', hint: 'Reorder, rotate, merge or delete pages' },
+  { id: 'metadata', label: 'Metadata', icon: 'policy', hint: 'See and scrub the file\'s hidden data' }
 ];
+
+const THEME_ICONS = { system: 'brightness_auto', light: 'light_mode', dark: 'dark_mode' } as const;
+const THEME_LABELS = { system: 'Theme: as the device', light: 'Theme: light', dark: 'Theme: dark' };
 
 @Component({
   selector: 'vl-ribbon-bar',
@@ -43,7 +46,7 @@ const RIBBON_TOOLS: RibbonTool[] = [
               [attr.aria-label]="studio.sidebarOpen() ? 'Hide page rail' : 'Show page rail'"
               title="Toggle pages rail"
             >
-              <vl-icon name="sidebar" [size]="18" />
+              <vl-icon name="dock_to_right" [size]="18" />
             </button>
           }
 
@@ -61,15 +64,15 @@ const RIBBON_TOOLS: RibbonTool[] = [
               type="button"
               class="hidden max-w-[10.5rem] items-center gap-1.5 truncate rounded-full bg-surface/80 px-2.5 py-1 text-xs font-medium text-ink-soft shadow-sm transition-colors hover:bg-surface hover:text-ink 2xl:inline-flex"
               (click)="openFileRequested.emit()"
-              [title]="studio.filename() + ' — Click to open another PDF'"
+              [title]="studio.filename() + ' (click to open another PDF)'"
             >
-              <vl-icon name="file" [size]="13" />
+              <vl-icon name="description" [size]="14" />
               <span class="truncate">{{ studio.filename() }}</span>
             </button>
           } @else {
             <span class="vl-pill hidden bg-accent-soft text-accent sm:inline-flex">
-              <vl-icon name="lock" [size]="12" />
-              100% local · MuPDF WASM
+              <vl-icon name="lock" [size]="14" />
+              Stays on this device
             </span>
           }
         </div>
@@ -86,13 +89,14 @@ const RIBBON_TOOLS: RibbonTool[] = [
                 [class.vl-ribbon-item--danger-active]="studio.activeTool() === tool.id && tool.dangerTone"
                 (click)="studio.setTool(tool.id)"
                 [title]="tool.hint"
+                [attr.aria-label]="tool.label"
                 [attr.aria-pressed]="studio.activeTool() === tool.id"
               >
-                <vl-icon [name]="tool.icon" [size]="15" />
+                <vl-icon [name]="tool.icon" [size]="16" />
                 <span class="hidden sm:inline">{{ tool.label }}</span>
                 @if (tool.id === 'metadata' && studio.metadataIssueCount() > 0) {
                   <span
-                    class="ml-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-warn-soft px-1 text-[0.625rem] font-bold text-warn"
+                    class="ml-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-warn-soft px-1 text-[0.6875rem] font-bold text-warn"
                   >
                     {{ studio.metadataIssueCount() }}
                   </span>
@@ -114,7 +118,7 @@ const RIBBON_TOOLS: RibbonTool[] = [
                 title="Undo (Ctrl+Z)"
                 aria-label="Undo"
               >
-                <vl-icon name="undo" [size]="15" />
+                <vl-icon name="undo" [size]="16" />
               </button>
               <button
                 type="button"
@@ -124,7 +128,7 @@ const RIBBON_TOOLS: RibbonTool[] = [
                 title="Redo (Ctrl+Shift+Z)"
                 aria-label="Redo"
               >
-                <vl-icon name="redo" [size]="15" />
+                <vl-icon name="redo" [size]="16" />
               </button>
             </div>
 
@@ -134,12 +138,12 @@ const RIBBON_TOOLS: RibbonTool[] = [
                 id="btn-apply-burn"
                 class="vl-btn-danger py-1.5 text-xs sm:text-sm"
                 [disabled]="studio.busy()"
-                (click)="studio.applyPendingChanges(false)"
-                title="Permanently strip underlying text and images with MuPDF"
+                (click)="studio.applyPendingChanges()"
+                title="Remove everything staged from the file for good"
               >
-                <vl-icon name="flame" [size]="15" />
-                <span>Apply &amp; Burn</span>
-                <span class="rounded-full bg-white/20 px-1.5 text-xs font-bold">{{ studio.pendingCount() }}</span>
+                <vl-icon name="done_all" [size]="16" />
+                <span>Apply</span>
+                <span class="rounded-full bg-surface/20 px-1.5 text-xs font-bold">{{ studio.pendingCount() }}</span>
               </button>
             }
 
@@ -148,11 +152,11 @@ const RIBBON_TOOLS: RibbonTool[] = [
               id="btn-export-pdf"
               class="vl-btn-primary py-1.5 text-xs sm:text-sm"
               [disabled]="studio.busy()"
-              (click)="studio.exportPdf(true, false)"
-              title="Apply pending edits and download clean PDF"
+              (click)="studio.exportPdf()"
+              title="Apply anything staged, check it, and download"
             >
-              <vl-icon name="download" [size]="15" />
-              <span class="hidden sm:inline">Export PDF</span>
+              <vl-icon name="download" [size]="16" />
+              <span class="sr-only sm:not-sr-only">Export PDF</span>
             </button>
           }
 
@@ -160,10 +164,10 @@ const RIBBON_TOOLS: RibbonTool[] = [
             type="button"
             class="vl-round-btn h-8 w-8 px-0"
             (click)="theme.cycle()"
-            [title]="'Theme: ' + theme.mode() + ' (click to switch)'"
-            aria-label="Switch colour theme"
+            [title]="themeLabel()"
+            [attr.aria-label]="themeLabel() + '. Change theme'"
           >
-            <vl-icon [name]="theme.dark() ? 'sun' : 'moon'" [size]="16" />
+            <vl-icon [name]="themeIcon()" [size]="16" />
           </button>
 
           <button
@@ -172,7 +176,8 @@ const RIBBON_TOOLS: RibbonTool[] = [
             [class.text-accent]="theme.highContrast()"
             (click)="theme.toggleContrast()"
             title="Toggle high contrast"
-            aria-label="Toggle high contrast"
+            [attr.aria-pressed]="theme.highContrast()"
+            aria-label="High contrast"
           >
             <vl-icon name="contrast" [size]="16" />
           </button>
@@ -185,7 +190,7 @@ const RIBBON_TOOLS: RibbonTool[] = [
           class="mx-auto flex flex-wrap items-center justify-center gap-3 rounded-full bg-surface/90 px-4 py-1 text-xs text-ink-soft shadow-sm"
         >
           @if (studio.activeTool() === 'blackout') {
-            <span class="font-semibold text-danger">Blackout mode</span>
+            <span class="font-semibold text-danger">Blackout</span>
             <span class="h-3.5 w-px bg-line"></span>
             <div class="flex items-center gap-1.5">
               <span class="text-ink-faint">Fill</span>
@@ -216,17 +221,17 @@ const RIBBON_TOOLS: RibbonTool[] = [
                 }
               </select>
             </label>
-            <span class="hidden text-ink-faint md:inline">Drag over any text or image to strip permanently</span>
+            <span class="hidden text-ink-faint md:inline">Drag over text or images</span>
           }
 
           @if (studio.activeTool() === 'erase') {
-            <span class="font-semibold text-danger">True Erase mode</span>
+            <span class="font-semibold text-danger">Erase</span>
             <span class="h-3.5 w-px bg-line"></span>
-            <span>Drag over text, logos, or images to strip underlying glyphs &amp; pixels completely with no black box.</span>
+            <span>Drag over text or images. What was there goes, with no box left behind.</span>
           }
 
           @if (studio.activeTool() === 'text') {
-            <span class="font-semibold text-accent">Text Editing</span>
+            <span class="font-semibold text-accent">Edit text</span>
             <span class="h-3.5 w-px bg-line"></span>
             <label class="flex items-center gap-1.5">
               <span class="text-ink-faint">Font</span>
@@ -260,7 +265,7 @@ const RIBBON_TOOLS: RibbonTool[] = [
                 (ngModelChange)="studio.activeTextColor.set($event)"
               />
             </label>
-            <span class="hidden text-ink-faint md:inline">Click existing text to edit in-place, or click blank space to add</span>
+            <span class="hidden text-ink-faint md:inline">Click a line to edit it, or an empty spot to add text</span>
           }
         </div>
       }
@@ -273,6 +278,9 @@ export class RibbonBarComponent {
 
   readonly openFileRequested = output<void>();
   readonly openHome = output<void>();
+
+  protected readonly themeIcon = computed<IconName>(() => THEME_ICONS[this.theme.mode()]);
+  protected readonly themeLabel = computed(() => THEME_LABELS[this.theme.mode()]);
 
   protected readonly tools = RIBBON_TOOLS;
   protected readonly blackoutColors = BLACKOUT_COLORS;

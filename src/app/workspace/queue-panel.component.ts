@@ -1,7 +1,7 @@
-import { ChangeDetectionStrategy, Component, inject, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, inject } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { PdfStudioService } from '../engine/pdf-worker.service';
-import { IconComponent } from '../ui/icon.component';
+import { IconComponent } from '../ui/icon/icon.component';
 
 @Component({
   selector: 'vl-queue-panel',
@@ -12,9 +12,9 @@ import { IconComponent } from '../ui/icon.component';
     <div class="flex h-full flex-col gap-3 overflow-hidden p-4">
       <div class="flex items-center justify-between">
         <div>
-          <span class="vl-eyebrow">Staging Queue</span>
+          <span class="vl-eyebrow">Staged</span>
           <h3 class="mt-0.5 font-display text-base font-semibold text-ink">
-            Pending Changes ({{ studio.pendingCount() }})
+            Waiting to be applied ({{ studio.pendingCount() }})
           </h3>
         </div>
         @if (studio.redactions().length > 0) {
@@ -35,8 +35,8 @@ import { IconComponent } from '../ui/icon.component';
           [class]="ver.verified ? 'border-ok/30 bg-ok-soft text-ok' : 'border-danger/30 bg-danger-soft text-danger'"
         >
           <div class="flex items-center gap-1.5 font-semibold">
-            <vl-icon name="shield-check" [size]="16" />
-            <span>{{ ver.verified ? 'True Redaction Verified' : 'Verification Warning' }}</span>
+            <vl-icon name="verified_user" [size]="16" />
+            <span>{{ ver.verified ? 'Checked: nothing left' : 'Something is left' }}</span>
           </div>
           <p class="mt-1 opacity-90">
             Checked {{ ver.checkedRegions }} redacted
@@ -44,10 +44,25 @@ import { IconComponent } from '../ui/icon.component';
             @if (ver.checkedTerms > 0) {
               and {{ ver.checkedTerms }} matched {{ ver.checkedTerms === 1 ? 'term' : 'terms' }}
             }
-            — {{ ver.leakedRegions + ver.leakedTerms.length }} leaked.
+            in the saved file.
           </p>
+          @if (ver.leakedRegions > 0) {
+            <p class="mt-1">
+              {{ ver.leakedRegions }} {{ ver.leakedRegions === 1 ? 'region still has' : 'regions still have' }} text under
+              {{ ver.leakedRegions === 1 ? 'it' : 'them' }}. Undo, and mark a slightly larger area.
+            </p>
+          }
+          @if (ver.hiddenTerms.length > 0) {
+            <p class="mt-1 break-words">
+              Still in the file's hidden data (its details, bookmarks, comments or fields):
+              <strong>{{ ver.hiddenTerms.join(', ') }}</strong>. Scrub it under Metadata.
+            </p>
+          }
+          @if (!ver.metadataClean) {
+            <p class="mt-1">Some metadata could not be removed.</p>
+          }
           @if (ver.sha256) {
-            <p class="mt-1.5 truncate font-mono text-[0.65rem] opacity-75" [title]="'SHA-256: ' + ver.sha256">
+            <p class="mt-1.5 truncate font-mono text-[0.6875rem] opacity-75" [title]="'SHA-256: ' + ver.sha256">
               SHA-256: {{ ver.sha256.slice(0, 22) }}…
             </p>
           }
@@ -61,22 +76,22 @@ import { IconComponent } from '../ui/icon.component';
             <input
               type="checkbox"
               class="h-3.5 w-3.5 rounded accent-accent"
-              [ngModel]="alsoScrubMetadata()"
-              (ngModelChange)="alsoScrubMetadata.set($event)"
+              [ngModel]="studio.scrubOnApply()"
+              (ngModelChange)="studio.scrubOnApply.set($event)"
             />
-            <span>Also scrub metadata &amp; XMP on burn</span>
+            <span>Also scrub metadata when applying</span>
           </label>
           <button
             type="button"
             class="vl-btn-danger w-full py-2 text-xs"
             [disabled]="studio.busy()"
-            (click)="studio.applyPendingChanges(alsoScrubMetadata())"
+            (click)="studio.applyPendingChanges()"
           >
-            <vl-icon name="flame" [size]="15" />
-            <span>Apply &amp; Burn Permanently</span>
+            <vl-icon name="done_all" [size]="16" />
+            <span>Apply for good</span>
           </button>
           <p class="text-[0.6875rem] leading-4 text-ink-faint">
-            MuPDF permanently strips underlying text glyphs, vector lines, and intersecting image pixels before saving.
+            Removes the text, drawing and image pixels under each mark, then checks the saved file. You can still undo until you close it.
           </p>
         </div>
       }
@@ -99,7 +114,7 @@ import { IconComponent } from '../ui/icon.component';
             >
               <div class="flex items-center gap-1.5">
                 <span
-                  class="vl-pill px-1.5 py-0 text-[0.625rem] font-bold uppercase"
+                  class="vl-pill px-1.5 py-0 text-[0.6875rem] font-semibold capitalize"
                   [class]="mark.mode === 'blackout' ? 'bg-ink text-surface' : 'bg-danger-soft text-danger'"
                 >
                   {{ mark.mode }}
@@ -110,9 +125,9 @@ import { IconComponent } from '../ui/icon.component';
                 }
               </div>
               @if (mark.matchedText) {
-                <p class="mt-1 truncate font-mono text-[0.7rem] text-ink">{{ mark.matchedText }}</p>
+                <p class="mt-1 truncate font-mono text-[0.6875rem] text-ink">{{ mark.matchedText }}</p>
               } @else {
-                <p class="mt-1 text-[0.7rem] text-ink-faint">
+                <p class="mt-1 text-[0.6875rem] text-ink-faint">
                   Region {{ Math.round(mark.rect[2] - mark.rect[0]) }}×{{ Math.round(mark.rect[3] - mark.rect[1]) }} pt
                 </p>
               }
@@ -124,7 +139,7 @@ import { IconComponent } from '../ui/icon.component';
               (click)="studio.removeRedaction(mark.id)"
               aria-label="Remove redaction mark"
             >
-              <vl-icon name="x" [size]="13" />
+              <vl-icon name="close" [size]="14" />
             </button>
           </div>
         }
@@ -144,8 +159,8 @@ import { IconComponent } from '../ui/icon.component';
               (click)="jumpToTextEdit(edit.pageIndex, edit.id)"
             >
               <div class="flex items-center gap-1.5">
-                <span class="vl-pill bg-accent-soft px-1.5 py-0 text-[0.625rem] font-bold uppercase text-accent">
-                  {{ edit.kind === 'replace' ? 'Replace Text' : 'Add Text' }}
+                <span class="vl-pill bg-accent-soft px-1.5 py-0 text-[0.6875rem] font-semibold text-accent">
+                  {{ edit.kind === 'replace' ? 'Replace' : 'Add' }}
                 </span>
                 <span class="text-[0.6875rem] text-ink-faint">Page {{ edit.pageIndex + 1 }}</span>
               </div>
@@ -158,19 +173,18 @@ import { IconComponent } from '../ui/icon.component';
               (click)="studio.removeTextEdit(edit.id)"
               aria-label="Remove text edit"
             >
-              <vl-icon name="x" [size]="13" />
+              <vl-icon name="close" [size]="14" />
             </button>
           </div>
         }
 
         @if (studio.pendingCount() === 0) {
           <div class="flex flex-1 flex-col items-center justify-center rounded-2xl bg-canvas/70 p-6 text-center text-xs text-ink-faint">
-            <vl-icon name="blackout" [size]="24" class="mb-2 opacity-50" />
-            <p class="font-medium text-ink-soft">No staged marks yet</p>
+            <vl-icon name="ink_marker" [size]="24" class="mb-2 opacity-50" />
+            <p class="font-medium text-ink-soft">Nothing staged yet</p>
             <p class="mt-1 leading-relaxed">
-              Draw with <strong class="text-ink">Blackout</strong> or <strong class="text-ink">Erase</strong>, click
-              text with <strong class="text-ink">Edit Text</strong>, or use <strong class="text-ink">Search</strong> to
-              batch-stage redactions before burning.
+              Draw with Blackout or Erase, click a line with Edit text, or mark every match with Search. Nothing changes
+              in the file until you apply.
             </p>
           </div>
         }
@@ -181,7 +195,6 @@ import { IconComponent } from '../ui/icon.component';
 export class QueuePanelComponent {
   protected readonly studio = inject(PdfStudioService);
   protected readonly Math = Math;
-  protected readonly alsoScrubMetadata = signal(true);
 
   protected jumpToRedaction(pageIndex: number, id: string): void {
     void this.studio.selectPage(pageIndex);

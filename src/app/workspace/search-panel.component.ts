@@ -2,7 +2,7 @@ import { ChangeDetectionStrategy, Component, inject } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { PII_PRESETS, PiiPreset, SearchMatch } from '../engine/pdf-models';
 import { PdfStudioService } from '../engine/pdf-worker.service';
-import { IconComponent } from '../ui/icon.component';
+import { IconComponent } from '../ui/icon/icon.component';
 
 @Component({
   selector: 'vl-search-panel',
@@ -12,7 +12,7 @@ import { IconComponent } from '../ui/icon.component';
   template: `
     <div class="flex h-full flex-col gap-3 overflow-hidden p-4">
       <div>
-        <span class="vl-eyebrow">Search &amp; Redact</span>
+        <span class="vl-eyebrow">Search and redact</span>
         <h3 class="mt-0.5 font-display text-base font-semibold text-ink">Find across all pages</h3>
       </div>
 
@@ -23,7 +23,7 @@ import { IconComponent } from '../ui/icon.component';
             id="search-redact-input"
             type="text"
             class="vl-input pr-9"
-            placeholder="Word, phrase, or regex…"
+            placeholder="Word, phrase or regex…"
             [ngModel]="studio.searchQuery()"
             (ngModelChange)="studio.searchQuery.set($event)"
             name="searchQuery"
@@ -72,7 +72,7 @@ import { IconComponent } from '../ui/icon.component';
 
       <!-- One-click PII detection presets -->
       <div class="flex flex-col gap-1.5">
-        <span class="vl-eyebrow">Quick PII Patterns</span>
+        <span class="vl-eyebrow">Personal details</span>
         <div class="flex flex-wrap gap-1.5">
           @for (preset of presets; track preset.id) {
             <button
@@ -81,7 +81,7 @@ import { IconComponent } from '../ui/icon.component';
               (click)="applyPreset(preset)"
               [title]="preset.description"
             >
-              <vl-icon name="sparkles" [size]="12" />
+              <vl-icon name="person_search" [size]="16" />
               <span>{{ preset.label }}</span>
             </button>
           }
@@ -111,8 +111,8 @@ import { IconComponent } from '../ui/icon.component';
               class="vl-btn-danger py-1.5 text-xs"
               (click)="studio.stageMatchesForRedaction(studio.searchMatches(), 'blackout')"
             >
-              <vl-icon name="blackout" [size]="14" />
-              <span>Blackout All</span>
+              <vl-icon name="ink_marker" [size]="16" />
+              <span>Blackout all</span>
             </button>
             <button
               type="button"
@@ -120,8 +120,8 @@ import { IconComponent } from '../ui/icon.component';
               class="vl-btn-secondary py-1.5 text-xs"
               (click)="studio.stageMatchesForRedaction(studio.searchMatches(), 'erase')"
             >
-              <vl-icon name="erase" [size]="14" />
-              <span>Erase All</span>
+              <vl-icon name="ink_eraser" [size]="16" />
+              <span>Erase all</span>
             </button>
           </div>
         </div>
@@ -138,9 +138,9 @@ import { IconComponent } from '../ui/icon.component';
                 (click)="studio.selectPage(match.pageIndex)"
               >
                 <span class="font-mono font-semibold text-ink">{{ match.text }}</span>
-                <p class="mt-0.5 truncate text-[0.7rem] text-ink-faint">{{ match.context }}</p>
+                <p class="mt-0.5 truncate text-[0.6875rem] text-ink-faint">{{ match.context }}</p>
               </button>
-              <span class="vl-pill shrink-0 bg-canvas text-[0.65rem] text-ink-soft">
+              <span class="vl-pill shrink-0 bg-canvas text-[0.6875rem] text-ink-soft">
                 P{{ match.pageIndex + 1 }}
               </span>
             </div>
@@ -165,8 +165,8 @@ import { IconComponent } from '../ui/icon.component';
         } @empty {
           <div class="flex flex-1 flex-col items-center justify-center rounded-2xl bg-canvas/70 p-6 text-center text-xs text-ink-faint">
             <vl-icon name="search" [size]="24" class="mb-2 opacity-50" />
-            <p class="font-medium text-ink-soft">Search any term or tap a PII preset above</p>
-            <p class="mt-1">Every match can be staged as a true Blackout or Erase across the entire PDF.</p>
+            <p class="font-medium text-ink-soft">Search for a word, or pick a kind of detail above</p>
+            <p class="mt-1">Matches on every page can be marked together. Words inside pictures and scans are not found: draw over those.</p>
           </div>
         }
       </div>
@@ -194,7 +194,7 @@ export class SearchPanelComponent {
   }
 
   protected applyPreset(preset: PiiPreset): void {
-    void this.studio.runSearch(preset.pattern, true, false);
+    void this.studio.runSearch(preset.pattern, true, !!preset.caseSensitive);
   }
 
   protected stageOne(match: SearchMatch, mode: 'blackout' | 'erase'): void {

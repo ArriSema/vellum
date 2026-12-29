@@ -1,6 +1,6 @@
 import { ChangeDetectionStrategy, Component, inject, output } from '@angular/core';
 import { PdfStudioService } from '../engine/pdf-worker.service';
-import { IconComponent } from '../ui/icon.component';
+import { IconComponent } from '../ui/icon/icon.component';
 
 @Component({
   selector: 'vl-page-organizer',
@@ -11,9 +11,9 @@ import { IconComponent } from '../ui/icon.component';
     <div class="flex h-full flex-col overflow-hidden">
       <div class="flex flex-wrap items-center justify-between gap-3 border-b border-line/70 px-6 py-4">
         <div>
-          <h2 class="font-display text-lg font-semibold text-ink">Page Management</h2>
+          <h2 class="font-display text-lg font-semibold text-ink">Pages</h2>
           <p class="text-xs text-ink-soft">
-            Reorder, rotate, duplicate, extract, delete, or merge pages directly inside MuPDF.
+            Reorder, rotate, duplicate, download, delete or merge pages.
           </p>
         </div>
 
@@ -24,8 +24,8 @@ import { IconComponent } from '../ui/icon.component';
             [disabled]="studio.busy()"
             (click)="studio.insertBlankPage(studio.pages().length - 1)"
           >
-            <vl-icon name="plus" [size]="15" />
-            <span>Insert Blank Page</span>
+            <vl-icon name="add" [size]="16" />
+            <span>Blank page</span>
           </button>
           <button
             type="button"
@@ -33,15 +33,15 @@ import { IconComponent } from '../ui/icon.component';
             [disabled]="studio.busy()"
             (click)="mergeRequested.emit()"
           >
-            <vl-icon name="merge" [size]="15" />
-            <span>Merge Another PDF</span>
+            <vl-icon name="library_add" [size]="16" />
+            <span>Merge PDF</span>
           </button>
           <button
             type="button"
             class="vl-btn-primary text-xs"
             (click)="studio.setTool('blackout')"
           >
-            <span>Back to Document</span>
+            <span>Back to the page</span>
           </button>
         </div>
       </div>
@@ -91,7 +91,7 @@ import { IconComponent } from '../ui/icon.component';
                     title="Move earlier"
                     aria-label="Move page earlier"
                   >
-                    <vl-icon name="chevron-left" [size]="15" />
+                    <vl-icon name="chevron_left" [size]="16" />
                   </button>
                   <button
                     type="button"
@@ -101,7 +101,7 @@ import { IconComponent } from '../ui/icon.component';
                     title="Move later"
                     aria-label="Move page later"
                   >
-                    <vl-icon name="chevron-right" [size]="15" />
+                    <vl-icon name="chevron_right" [size]="16" />
                   </button>
                 </div>
 
@@ -114,7 +114,7 @@ import { IconComponent } from '../ui/icon.component';
                     title="Rotate 90° left"
                     aria-label="Rotate left"
                   >
-                    <vl-icon name="rotate-left" [size]="14" />
+                    <vl-icon name="rotate_left" [size]="16" />
                   </button>
                   <button
                     type="button"
@@ -124,7 +124,7 @@ import { IconComponent } from '../ui/icon.component';
                     title="Rotate 90° right"
                     aria-label="Rotate right"
                   >
-                    <vl-icon name="rotate-right" [size]="14" />
+                    <vl-icon name="rotate_right" [size]="16" />
                   </button>
                   <button
                     type="button"
@@ -134,7 +134,7 @@ import { IconComponent } from '../ui/icon.component';
                     title="Duplicate page"
                     aria-label="Duplicate page"
                   >
-                    <vl-icon name="copy" [size]="14" />
+                    <vl-icon name="content_copy" [size]="16" />
                   </button>
                   <button
                     type="button"
@@ -144,7 +144,7 @@ import { IconComponent } from '../ui/icon.component';
                     title="Download this page as separate PDF"
                     aria-label="Extract page"
                   >
-                    <vl-icon name="download" [size]="14" />
+                    <vl-icon name="download" [size]="16" />
                   </button>
                   <button
                     type="button"
@@ -154,7 +154,7 @@ import { IconComponent } from '../ui/icon.component';
                     title="Delete page"
                     aria-label="Delete page"
                   >
-                    <vl-icon name="trash" [size]="14" />
+                    <vl-icon name="delete" [size]="16" />
                   </button>
                 </div>
               </div>

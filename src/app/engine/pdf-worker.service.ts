@@ -1,4 +1,4 @@
-import { Injectable, computed, inject, signal } from '@angular/core';
+import { Injectable, WritableSignal, computed, inject, signal } from '@angular/core';
 import { ToastService } from '../ui/toast.service';
 import {
   DEFAULT_SANITIZE_OPTIONS,
@@ -16,13 +16,17 @@ import {
   ToolMode,
   VerificationReport
 } from './pdf-models';
+import { rotateRect } from './rotate-rect';
 
 interface HistorySnapshot {
   bytes: Uint8Array;
   redactions: RedactionMark[];
   textEdits: TextEditItem[];
   activePageIndex: number;
+  redacted: boolean;
 }
+
+type EngineResult = { summary: DocumentSummary; bytes: Uint8Array };
 
 const MAX_HISTORY = 25;
 
@@ -33,7 +37,12 @@ export class PdfStudioService {
   private worker: Worker | null = null;
   private reqId = 1;
   private readonly pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
-  private currentBytes: Uint8Array | null = null;
+  // Never changed in place, only replaced: history entries share it rather than each holding a copy of the file.
+  private readonly currentBytes = signal<Uint8Array | null>(null);
+  /** The bytes as last opened or exported. */
+  private readonly keptBytes = signal<Uint8Array | null>(null);
+  /** Whether a redaction has been applied to this document (it names the exported file). */
+  private readonly redacted = signal(false);
   private renderGeneration = 0;
 
   // Core document signals
@@ -45,8 +54,7 @@ export class PdfStudioService {
   readonly activePageIndex = signal(0);
   readonly zoom = signal(1.2);
   readonly activeTool = signal<ToolMode>('blackout');
-  readonly sidebarOpen = signal(true);
-  readonly inspectorOpen = signal(true);
+  readonly sidebarOpen = signal(typeof window === 'undefined' || window.innerWidth >= 768);
 
   // Staged redactions & defaults
   readonly redactions = signal<RedactionMark[]>([]);
@@ -70,6 +78,8 @@ export class PdfStudioService {
 
   // Metadata & sanitization state
   readonly sanitizeOptions = signal<SanitizeOptions>({ ...DEFAULT_SANITIZE_OPTIONS });
+  /** Whether applying changes also scrubs the metadata: one choice for every Apply and Export button. */
+  readonly scrubOnApply = signal(true);
   readonly lastVerification = signal<VerificationReport | null>(null);
 
   // Rendered images & extracted structure
@@ -89,6 +99,8 @@ export class PdfStudioService {
   readonly canUndo = computed(() => this.undoStack().length > 0);
   readonly canRedo = computed(() => this.redoStack().length > 0);
   readonly pendingCount = computed(() => this.redactions().length + this.textEdits().length);
+  /** Work that closing the document would lose. */
+  readonly unsaved = computed(() => this.pendingCount() > 0 || this.currentBytes() !== this.keptBytes());
 
   readonly activePageRedactions = computed(() =>
     this.redactions().filter((r) => r.pageIndex === this.activePageIndex())
@@ -151,7 +163,7 @@ export class PdfStudioService {
   }
 
   async openFile(file: File): Promise<void> {
-    await this.withBusy('Opening PDF in MuPDF…', async () => {
+    await this.attempt('Opening PDF…', async () => {
       const bytes = new Uint8Array(await file.arrayBuffer());
       const summary = await this.callWorker<DocumentSummary>({ type: 'loadBytes', bytes });
       this.resetSessionState(file.name, bytes, summary);
@@ -161,19 +173,24 @@ export class PdfStudioService {
   }
 
   async loadSample(): Promise<void> {
-    await this.withBusy('Generating sample confidential PDF…', async () => {
+    await this.attempt('Making the sample PDF…', async () => {
       const res = await this.callWorker<{ summary: DocumentSummary; bytes: Uint8Array; filename: string }>({
         type: 'loadSample'
       });
       this.resetSessionState(res.filename, new Uint8Array(res.bytes), res.summary);
       await this.refreshActivePageAndThumbnails();
-      this.toast.show('Loaded confidential sample PDF — try Blackout, Erase, or Search & Redact.', 'success');
+      this.toast.show('Opened the sample. Try Blackout, Erase or Search.', 'success');
     });
   }
 
   closeDocument(): void {
+    this.renderGeneration++;
     this.clearImageUrls();
-    this.currentBytes = null;
+    this.currentBytes.set(null);
+    this.keptBytes.set(null);
+    this.redacted.set(false);
+    this.activePageStructure.set(null);
+    this.searchQuery.set('');
     this.filename.set(null);
     this.summary.set(null);
     this.redactions.set([]);
@@ -187,12 +204,6 @@ export class PdfStudioService {
 
   setTool(tool: ToolMode): void {
     this.activeTool.set(tool);
-    if (tool === 'search' || tool === 'metadata' || tool === 'blackout' || tool === 'erase' || tool === 'text') {
-      this.inspectorOpen.set(true);
-    }
-    if (tool === 'pages') {
-      this.sidebarOpen.set(true);
-    }
   }
 
   async selectPage(index: number): Promise<void> {
@@ -265,6 +276,7 @@ export class PdfStudioService {
   }
 
   updateTextEdit(id: string, patch: Partial<Omit<TextEditItem, 'id'>>): void {
+    this.pushUndo();
     this.textEdits.update((list) => list.map((item) => (item.id === id ? { ...item, ...patch } : item)));
   }
 
@@ -310,9 +322,16 @@ export class PdfStudioService {
   }
 
   stageMatchesForRedaction(matches: SearchMatch[], mode: RedactionMode): void {
-    if (matches.length === 0) return;
+    // A match already staged is not staged twice.
+    const fresh = matches.filter(
+      (m) => !this.redactions().some((r) => r.pageIndex === m.pageIndex && r.rect.every((v, i) => v === m.rect[i]))
+    );
+    if (fresh.length === 0) {
+      if (matches.length > 0) this.toast.show('Already staged.', 'info');
+      return;
+    }
     this.pushUndo();
-    const newMarks: RedactionMark[] = matches.map((m, idx) => ({
+    const newMarks: RedactionMark[] = fresh.map((m, idx) => ({
       id: `red-s-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
       pageIndex: m.pageIndex,
       rect: m.rect,
@@ -320,187 +339,145 @@ export class PdfStudioService {
       colorHex: mode === 'blackout' ? this.blackoutColor() : '#FFFFFF',
       label: mode === 'blackout' ? this.blackoutLabel() : '',
       source: 'search',
-      matchedText: m.text
+      matchedText: m.text,
+      textRects: m.textRects
     }));
     this.redactions.update((list) => [...list, ...newMarks]);
     this.lastVerification.set(null);
     this.toast.show(
-      `Staged ${newMarks.length} ${mode === 'blackout' ? 'Blackout' : 'Erase'} ${newMarks.length === 1 ? 'mark' : 'marks'} — click Apply & Burn to permanently strip.`,
+      `Staged ${newMarks.length} ${newMarks.length === 1 ? 'mark' : 'marks'}. Nothing is removed until you apply.`,
       'success'
     );
   }
 
   // --- Permanent Burn-In (True Redaction + Baked Text Edits) ---
 
-  async applyPendingChanges(alsoScrubMetadata = false): Promise<VerificationReport | null> {
+  /** Applies everything staged. Returns what the check found, or null if nothing was applied. */
+  async applyPendingChanges(): Promise<VerificationReport | null> {
     if (!this.hasDocument()) return null;
     const redactions = this.redactions();
     const textEdits = this.textEdits();
-    if (redactions.length === 0 && textEdits.length === 0 && !alsoScrubMetadata) {
-      this.toast.show('No pending redactions or text edits to apply.', 'info');
+    if (redactions.length === 0 && textEdits.length === 0) {
+      this.toast.show('Nothing is staged to apply.', 'info');
       return null;
     }
 
-    this.pushUndo();
-    return this.withBusy('Permanently stripping content with MuPDF WASM…', async () => {
-      const res = await this.callWorker<{
-        summary: DocumentSummary;
-        bytes: Uint8Array;
-        verification: VerificationReport;
-      }>({
+    let report: VerificationReport | null = null;
+    await this.change('Applying changes…', async () => {
+      const res = await this.callWorker<EngineResult & { verification: VerificationReport }>({
         type: 'applyEdits',
         redactions,
         textEdits,
-        sanitize: alsoScrubMetadata ? this.sanitizeOptions() : undefined
+        sanitize: this.scrubOnApply() ? this.sanitizeOptions() : undefined
       });
-      this.currentBytes = new Uint8Array(res.bytes);
-      this.summary.set(res.summary);
-      this.redactions.set([]);
-      this.textEdits.set([]);
+      this.accept(res);
+      if (redactions.length > 0) this.redacted.set(true);
+      // Only those sent: one drawn while this ran is still waiting.
+      this.redactions.update((list) => list.filter((r) => !redactions.includes(r)));
+      this.textEdits.update((list) => list.filter((e) => !textEdits.includes(e)));
       this.selectedRedactionId.set(null);
       this.selectedTextEditId.set(null);
-      this.lastVerification.set(res.verification);
-      if (this.searchQuery().trim()) {
-        await this.runSearch(undefined, undefined, undefined, true);
-      }
-      await this.refreshActivePageAndThumbnails();
+      if (redactions.length > 0 || !res.verification.verified) this.lastVerification.set(res.verification);
+      report = res.verification;
 
-      if (res.verification.verified) {
-        this.toast.show('True redaction verified — underlying text, pixels, and objects permanently removed.', 'success', 4800);
+      if (!res.verification.verified) {
+        this.toast.show('Applied, but the check found something left. See the panel on the right.', 'danger', 6000);
       } else {
-        this.toast.show('Applied changes, but verification flagged remaining text in a region.', 'danger', 5000);
+        this.toast.show(redactions.length > 0 ? 'Applied and checked. The content is gone from the file.' : 'Changes applied.', 'success', 4800);
       }
-      return res.verification;
     });
+    return report;
   }
 
   // --- Page Management ---
 
   async rotatePage(pageIndex: number, deltaDegrees: 90 | -90): Promise<void> {
-    this.pushUndo();
-    await this.withBusy('Rotating page…', async () => {
-      const res = await this.callWorker<{ summary: DocumentSummary; bytes: Uint8Array }>({
-        type: 'rotatePage',
-        pageIndex,
-        deltaDegrees
-      });
-      this.currentBytes = new Uint8Array(res.bytes);
-      this.summary.set(res.summary);
-      await this.refreshActivePageAndThumbnails();
+    if (this.textEdits().some((e) => e.pageIndex === pageIndex)) {
+      this.toast.show('Apply or remove the text staged on this page before turning it.', 'info');
+      return;
+    }
+    const page = this.pages()[pageIndex];
+    if (!page) return;
+    await this.change('Rotating page…', async () => {
+      this.accept(await this.callWorker<EngineResult>({ type: 'rotatePage', pageIndex, deltaDegrees }));
+      // Staged marks turn with the page, to stay on what they were drawn over.
+      const turn = (r: PdfRect) => rotateRect(r, deltaDegrees, page.width, page.height);
+      this.redactions.update((list) =>
+        list.map((r) => (r.pageIndex === pageIndex ? { ...r, rect: turn(r.rect), textRects: r.textRects?.map(turn) } : r))
+      );
     });
   }
 
   async movePage(fromIndex: number, toIndex: number): Promise<void> {
     const count = this.summary()?.pageCount ?? 0;
     if (fromIndex < 0 || toIndex < 0 || fromIndex >= count || toIndex >= count || fromIndex === toIndex) return;
-    this.pushUndo();
     const order = Array.from({ length: count }, (_, i) => i);
     const [moved] = order.splice(fromIndex, 1);
     order.splice(toIndex, 0, moved);
 
-    await this.withBusy('Reordering pages…', async () => {
-      const res = await this.callWorker<{ summary: DocumentSummary; bytes: Uint8Array }>({
-        type: 'reorderPages',
-        newOrder: order
-      });
-      this.currentBytes = new Uint8Array(res.bytes);
-      this.summary.set(res.summary);
-      this.remapStagedPages(order);
-      if (this.activePageIndex() === fromIndex) this.activePageIndex.set(toIndex);
-      await this.refreshActivePageAndThumbnails();
+    await this.change('Moving page…', async () => {
+      this.accept(await this.callWorker<EngineResult>({ type: 'reorderPages', newOrder: order }));
+      this.remapStagedPages((page) => order.indexOf(page));
+      // Whichever page was open stays open.
+      this.activePageIndex.update((page) => order.indexOf(page));
     });
   }
 
   async duplicatePage(pageIndex: number): Promise<void> {
-    this.pushUndo();
-    await this.withBusy('Duplicating page…', async () => {
-      const res = await this.callWorker<{ summary: DocumentSummary; bytes: Uint8Array }>({
-        type: 'duplicatePage',
-        pageIndex
-      });
-      this.currentBytes = new Uint8Array(res.bytes);
-      this.summary.set(res.summary);
-      this.redactions.update((list) =>
-        list.map((r) => (r.pageIndex > pageIndex ? { ...r, pageIndex: r.pageIndex + 1 } : r))
-      );
-      this.textEdits.update((list) =>
-        list.map((e) => (e.pageIndex > pageIndex ? { ...e, pageIndex: e.pageIndex + 1 } : e))
-      );
+    await this.change('Duplicating page…', async () => {
+      this.accept(await this.callWorker<EngineResult>({ type: 'duplicatePage', pageIndex }));
+      this.remapStagedPages((page) => (page > pageIndex ? page + 1 : page));
+      // The copy holds the same content, so it gets the same marks.
+      const copy = <T extends { id: string; pageIndex: number }>(list: T[]): T[] => [
+        ...list,
+        ...list.filter((x) => x.pageIndex === pageIndex).map((x) => ({ ...x, id: `${x.id}-copy-${Date.now()}`, pageIndex: pageIndex + 1 }))
+      ];
+      this.redactions.update(copy);
+      this.textEdits.update(copy);
       this.activePageIndex.set(pageIndex + 1);
-      await this.refreshActivePageAndThumbnails();
       this.toast.show(`Duplicated page ${pageIndex + 1}.`, 'success');
     });
   }
 
   async deletePage(pageIndex: number): Promise<void> {
     if ((this.summary()?.pageCount ?? 0) <= 1) {
-      this.toast.show('A PDF must contain at least one page.', 'danger');
+      this.toast.show('A PDF must keep at least one page.', 'danger');
       return;
     }
-    this.pushUndo();
-    await this.withBusy('Deleting page…', async () => {
-      const res = await this.callWorker<{ summary: DocumentSummary; bytes: Uint8Array }>({
-        type: 'deletePage',
-        pageIndex
-      });
-      this.currentBytes = new Uint8Array(res.bytes);
-      this.summary.set(res.summary);
-      this.redactions.update((list) =>
-        list
-          .filter((r) => r.pageIndex !== pageIndex)
-          .map((r) => (r.pageIndex > pageIndex ? { ...r, pageIndex: r.pageIndex - 1 } : r))
-      );
-      this.textEdits.update((list) =>
-        list
-          .filter((e) => e.pageIndex !== pageIndex)
-          .map((e) => (e.pageIndex > pageIndex ? { ...e, pageIndex: e.pageIndex - 1 } : e))
-      );
-      const nextActive = Math.min(this.activePageIndex(), res.summary.pageCount - 1);
-      this.activePageIndex.set(nextActive);
-      await this.refreshActivePageAndThumbnails();
+    await this.change('Deleting page…', async () => {
+      this.accept(await this.callWorker<EngineResult>({ type: 'deletePage', pageIndex }));
+      this.remapStagedPages((page) => (page === pageIndex ? -1 : page > pageIndex ? page - 1 : page));
+      const last = this.pages().length - 1;
+      this.activePageIndex.update((page) => Math.min(page > pageIndex ? page - 1 : page, last));
       this.toast.show(`Deleted page ${pageIndex + 1}.`, 'info');
     });
   }
 
   async insertBlankPage(afterIndex?: number): Promise<void> {
     const idx = afterIndex ?? this.activePageIndex();
-    this.pushUndo();
-    await this.withBusy('Inserting blank page…', async () => {
-      const res = await this.callWorker<{ summary: DocumentSummary; bytes: Uint8Array }>({
-        type: 'insertBlankPage',
-        afterIndex: idx
-      });
-      this.currentBytes = new Uint8Array(res.bytes);
-      this.summary.set(res.summary);
-      this.redactions.update((list) =>
-        list.map((r) => (r.pageIndex > idx ? { ...r, pageIndex: r.pageIndex + 1 } : r))
-      );
-      this.textEdits.update((list) =>
-        list.map((e) => (e.pageIndex > idx ? { ...e, pageIndex: e.pageIndex + 1 } : e))
-      );
+    await this.change('Inserting blank page…', async () => {
+      this.accept(await this.callWorker<EngineResult>({ type: 'insertBlankPage', afterIndex: idx }));
+      this.remapStagedPages((page) => (page > idx ? page + 1 : page));
       this.activePageIndex.set(idx + 1);
-      await this.refreshActivePageAndThumbnails();
-      this.toast.show('Inserted blank page.', 'success');
+      this.toast.show('Inserted a blank page.', 'success');
     });
   }
 
   async mergePdfFile(file: File): Promise<void> {
-    this.pushUndo();
-    await this.withBusy(`Merging ${file.name}…`, async () => {
+    await this.change(`Merging ${file.name}…`, async () => {
       const otherBytes = new Uint8Array(await file.arrayBuffer());
-      const res = await this.callWorker<{ summary: DocumentSummary; bytes: Uint8Array; addedPages: number }>({
-        type: 'mergePdf',
-        otherBytes
-      });
-      this.currentBytes = new Uint8Array(res.bytes);
-      this.summary.set(res.summary);
-      await this.refreshActivePageAndThumbnails();
-      this.toast.show(`Appended ${res.addedPages} ${res.addedPages === 1 ? 'page' : 'pages'} from ${file.name}.`, 'success');
+      const res = await this.callWorker<EngineResult & { addedPages: number }>({ type: 'mergePdf', otherBytes });
+      this.accept(res);
+      this.toast.show(`Added ${res.addedPages} ${res.addedPages === 1 ? 'page' : 'pages'} from ${file.name}.`, 'success');
     });
   }
 
   async extractPage(pageIndex: number): Promise<void> {
-    await this.withBusy(`Extracting page ${pageIndex + 1}…`, async () => {
+    if ([...this.redactions(), ...this.textEdits()].some((x) => x.pageIndex === pageIndex)) {
+      this.toast.show('This page has changes staged. Apply them first, or the copy would still hold the original content.', 'danger', 6000);
+      return;
+    }
+    await this.attempt(`Extracting page ${pageIndex + 1}…`, async () => {
       const bytes = await this.callWorker<Uint8Array>({
         type: 'extractPages',
         pageIndices: [pageIndex]
@@ -514,126 +491,166 @@ export class PdfStudioService {
   // --- Metadata Editing & Scrubbing ---
 
   async saveMetadataFields(fields: Partial<Pick<PdfMetadata, 'title' | 'author' | 'subject' | 'keywords' | 'creator' | 'producer'>>): Promise<void> {
-    this.pushUndo();
-    await this.withBusy('Updating PDF metadata…', async () => {
-      const res = await this.callWorker<{ summary: DocumentSummary; bytes: Uint8Array }>({
-        type: 'updateMetadata',
-        fields
-      });
-      this.currentBytes = new Uint8Array(res.bytes);
-      this.summary.set(res.summary);
-      this.toast.show('Saved document metadata.', 'success');
+    await this.change('Saving metadata…', async () => {
+      this.accept(await this.callWorker<EngineResult>({ type: 'updateMetadata', fields }));
+      this.toast.show('Metadata saved.', 'success');
     });
   }
 
   async scrubAllMetadata(): Promise<void> {
-    this.pushUndo();
-    await this.withBusy('Scrubbing metadata, XMP, and hidden objects…', async () => {
-      const res = await this.callWorker<{ summary: DocumentSummary; bytes: Uint8Array }>({
-        type: 'scrubMetadata',
-        options: this.sanitizeOptions()
-      });
-      this.currentBytes = new Uint8Array(res.bytes);
-      this.summary.set(res.summary);
-      await this.refreshActivePageAndThumbnails();
-      this.toast.show('Metadata and hidden data permanently scrubbed.', 'success');
+    await this.change('Scrubbing metadata…', async () => {
+      this.accept(await this.callWorker<EngineResult>({ type: 'scrubMetadata', options: this.sanitizeOptions() }));
+      this.toast.show('The selected metadata is gone from the file.', 'success');
     });
   }
 
   // --- Export ---
 
-  async exportPdf(applyPendingFirst = true, scrubMetadata = false): Promise<void> {
-    if (!this.hasDocument()) return;
-    if (applyPendingFirst && (this.pendingCount() > 0 || scrubMetadata)) {
-      await this.applyPendingChanges(scrubMetadata);
+  async exportPdf(): Promise<void> {
+    if (!this.hasDocument() || this.busy()) return;
+    if (this.pendingCount() > 0) {
+      const report = await this.applyPendingChanges();
+      if (!report) return;
+      if (!report.verified) {
+        this.toast.show('Not exported: the check found something left. See the panel, then export again if you accept it.', 'danger', 8000);
+        return;
+      }
     }
-    if (!this.currentBytes) return;
+    const bytes = this.currentBytes();
+    if (!bytes) return;
     const base = (this.filename() ?? 'document.pdf').replace(/\.pdf$/i, '');
-    const outName = `${base}-redacted.pdf`;
-    this.triggerDownload(this.currentBytes, outName);
+    const outName = `${base}-${this.redacted() ? 'redacted' : 'edited'}.pdf`;
+    this.triggerDownload(bytes, outName);
+    this.keptBytes.set(bytes);
     this.toast.show(`Exported ${outName}`, 'success');
   }
 
   // --- Undo / Redo ---
 
   async undo(): Promise<void> {
-    const stack = this.undoStack();
-    if (stack.length === 0 || !this.currentBytes) return;
-    const prev = stack[stack.length - 1];
-    const currentSnap: HistorySnapshot = {
-      bytes: new Uint8Array(this.currentBytes),
-      redactions: structuredClone(this.redactions()),
-      textEdits: structuredClone(this.textEdits()),
-      activePageIndex: this.activePageIndex()
-    };
-    this.undoStack.set(stack.slice(0, -1));
-    this.redoStack.update((list) => [...list.slice(-(MAX_HISTORY - 1)), currentSnap]);
-    await this.restoreSnapshot(prev);
+    await this.step(this.undoStack, this.redoStack);
   }
 
   async redo(): Promise<void> {
-    const stack = this.redoStack();
-    if (stack.length === 0 || !this.currentBytes) return;
-    const next = stack[stack.length - 1];
-    const currentSnap: HistorySnapshot = {
-      bytes: new Uint8Array(this.currentBytes),
-      redactions: structuredClone(this.redactions()),
-      textEdits: structuredClone(this.textEdits()),
-      activePageIndex: this.activePageIndex()
+    await this.step(this.redoStack, this.undoStack);
+  }
+
+  /** Takes the last entry of one history and puts where we are now on the other. */
+  private async step(from: WritableSignal<HistorySnapshot[]>, to: WritableSignal<HistorySnapshot[]>): Promise<void> {
+    const snap = from().at(-1);
+    const now = this.snapshot();
+    if (!snap || !now || this.busy()) return;
+    if (snap.bytes !== now.bytes) {
+      const restored = await this.attempt('Restoring…', async () => {
+        const summary = await this.callWorker<DocumentSummary>({ type: 'loadBytes', bytes: snap.bytes });
+        this.restore(snap);
+        this.accept({ summary, bytes: snap.bytes });
+        await this.afterChange();
+      });
+      if (!restored) return;
+    } else {
+      const samePage = snap.activePageIndex === now.activePageIndex;
+      this.restore(snap);
+      if (!samePage) void this.renderActivePage();
+    }
+    from.update((list) => list.slice(0, -1));
+    to.update((list) => [...list.slice(-(MAX_HISTORY - 1)), now]);
+  }
+
+  private snapshot(): HistorySnapshot | null {
+    const bytes = this.currentBytes();
+    if (!bytes) return null;
+    return {
+      bytes,
+      redactions: this.redactions(),
+      textEdits: this.textEdits(),
+      activePageIndex: this.activePageIndex(),
+      redacted: this.redacted()
     };
-    this.redoStack.set(stack.slice(0, -1));
-    this.undoStack.update((list) => [...list.slice(-(MAX_HISTORY - 1)), currentSnap]);
-    await this.restoreSnapshot(next);
+  }
+
+  private restore(snap: HistorySnapshot): void {
+    this.redactions.set(snap.redactions);
+    this.textEdits.set(snap.textEdits);
+    this.activePageIndex.set(snap.activePageIndex);
+    this.redacted.set(snap.redacted);
   }
 
   private pushUndo(): void {
-    if (!this.currentBytes) return;
-    const snap: HistorySnapshot = {
-      bytes: new Uint8Array(this.currentBytes),
-      redactions: structuredClone(this.redactions()),
-      textEdits: structuredClone(this.textEdits()),
-      activePageIndex: this.activePageIndex()
-    };
+    const snap = this.snapshot();
+    if (!snap) return;
     this.undoStack.update((list) => [...list.slice(-(MAX_HISTORY - 1)), snap]);
     this.redoStack.set([]);
   }
 
-  private async restoreSnapshot(snap: HistorySnapshot): Promise<void> {
-    const bytesChanged = !this.currentBytes || !bytesEqual(this.currentBytes, snap.bytes);
-    this.redactions.set(snap.redactions);
-    this.textEdits.set(snap.textEdits);
-    this.activePageIndex.set(snap.activePageIndex);
-    if (bytesChanged) {
-      await this.withBusy('Restoring snapshot…', async () => {
-        const summary = await this.callWorker<DocumentSummary>({ type: 'loadBytes', bytes: snap.bytes });
-        this.currentBytes = new Uint8Array(snap.bytes);
-        this.summary.set(summary);
-        await this.refreshActivePageAndThumbnails();
-      });
+  /** Moves staged work to its page's new number; a page given -1 has gone, and its staged work with it. */
+  private remapStagedPages(newIndex: (page: number) => number): void {
+    const move = <T extends { pageIndex: number }>(list: T[]): T[] =>
+      list.map((x) => ({ ...x, pageIndex: newIndex(x.pageIndex) })).filter((x) => x.pageIndex >= 0);
+    this.redactions.update(move);
+    this.textEdits.update(move);
+  }
+
+  /** Takes on the engine's new version of the document. An earlier check no longer describes it. */
+  private accept(res: EngineResult): void {
+    this.currentBytes.set(res.bytes);
+    this.summary.set(res.summary);
+    this.lastVerification.set(null);
+  }
+
+  /** Search results hold places on pages, so they are found again whenever the pages change. */
+  private async afterChange(): Promise<void> {
+    if (this.searchMatches().length > 0) {
+      this.searchMatches.set([]);
+      await this.runSearch(undefined, undefined, undefined, true);
+    }
+    await this.refreshActivePageAndThumbnails();
+  }
+
+  /** One change to the document, which undo takes back. A change that fails leaves no undo step behind. */
+  private async change(label: string, fn: () => Promise<void>): Promise<void> {
+    if (this.busy()) return;
+    const undo = this.undoStack();
+    const redo = this.redoStack();
+    this.pushUndo();
+    const before = this.currentBytes();
+    const done = await this.attempt(label, async () => {
+      await fn();
+      await this.afterChange();
+    });
+    if (!done && this.currentBytes() === before) {
+      this.undoStack.set(undo);
+      this.redoStack.set(redo);
     }
   }
 
-  private remapStagedPages(newOrder: number[]): void {
-    const oldToNew = new Map<number, number>();
-    newOrder.forEach((oldIdx, newIdx) => oldToNew.set(oldIdx, newIdx));
-    this.redactions.update((list) =>
-      list
-        .filter((r) => oldToNew.has(r.pageIndex))
-        .map((r) => ({ ...r, pageIndex: oldToNew.get(r.pageIndex)! }))
-    );
-    this.textEdits.update((list) =>
-      list
-        .filter((e) => oldToNew.has(e.pageIndex))
-        .map((e) => ({ ...e, pageIndex: oldToNew.get(e.pageIndex)! }))
-    );
+  /** Runs one thing at a time, showing what it is and, if it fails, why. */
+  private async attempt(label: string, fn: () => Promise<void>): Promise<boolean> {
+    if (this.busy()) return false;
+    this.busy.set(true);
+    this.busyLabel.set(label);
+    try {
+      await fn();
+      return true;
+    } catch (err) {
+      this.toast.show(err instanceof Error ? err.message : String(err), 'danger', 6000);
+      return false;
+    } finally {
+      this.busy.set(false);
+      this.busyLabel.set('');
+    }
   }
 
   private resetSessionState(filename: string, bytes: Uint8Array, summary: DocumentSummary): void {
     this.clearImageUrls();
     this.filename.set(filename);
-    this.currentBytes = bytes;
+    this.currentBytes.set(bytes);
+    this.keptBytes.set(bytes);
+    this.redacted.set(false);
     this.summary.set(summary);
     this.activePageIndex.set(0);
+    // The usual size, or as wide as a small screen allows.
+    this.zoom.set(Math.max(0.5, Math.min(1.2, Math.floor(((window.innerWidth - 72) / (summary.pages[0]?.width || 612)) * 100) / 100)));
     this.redactions.set([]);
     this.textEdits.set([]);
     this.selectedRedactionId.set(null);
@@ -715,26 +732,4 @@ export class PdfStudioService {
     a.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1500);
   }
-
-  private async withBusy<T>(label: string, fn: () => Promise<T>): Promise<T> {
-    this.busy.set(true);
-    this.busyLabel.set(label);
-    try {
-      return await fn();
-    } catch (err) {
-      this.toast.show(err instanceof Error ? err.message : String(err), 'danger');
-      throw err;
-    } finally {
-      this.busy.set(false);
-      this.busyLabel.set('');
-    }
-  }
-}
-
-function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.byteLength !== b.byteLength) return false;
-  for (let i = 0; i < a.byteLength; i++) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
 }

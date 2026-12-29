@@ -2,7 +2,7 @@ import { ChangeDetectionStrategy, Component, effect, inject, signal } from '@ang
 import { FormsModule } from '@angular/forms';
 import { SanitizeOptions } from '../engine/pdf-models';
 import { PdfStudioService } from '../engine/pdf-worker.service';
-import { IconComponent } from '../ui/icon.component';
+import { IconComponent } from '../ui/icon/icon.component';
 
 @Component({
   selector: 'vl-metadata-panel',
@@ -12,50 +12,50 @@ import { IconComponent } from '../ui/icon.component';
   template: `
     <div class="flex h-full flex-col gap-3 overflow-y-auto p-4">
       <div>
-        <span class="vl-eyebrow">Sanitization &amp; Privacy</span>
-        <h3 class="mt-0.5 font-display text-base font-semibold text-ink">Metadata Scrubber</h3>
+        <span class="vl-eyebrow">Metadata</span>
+        <h3 class="mt-0.5 font-display text-base font-semibold text-ink">What the file says about itself</h3>
       </div>
 
       @if (studio.metadata(); as meta) {
         <!-- Detected hidden data audit summary -->
         <div class="vl-bento gap-2 rounded-2xl p-3">
           <div class="flex items-center justify-between">
-            <span class="text-xs font-semibold text-ink">Hidden Data Audit</span>
+            <span class="text-xs font-semibold text-ink">Hidden data</span>
             @if (studio.metadataIssueCount() === 0) {
               <span class="vl-pill bg-ok-soft text-ok">
-                <vl-icon name="shield-check" [size]="12" />
+                <vl-icon name="verified_user" [size]="14" />
                 Clean
               </span>
             } @else {
               <span class="vl-pill bg-warn-soft text-warn">
-                {{ studio.metadataIssueCount() }} detected
+                {{ studio.metadataIssueCount() }} found
               </span>
             }
           </div>
 
           <div class="grid grid-cols-2 gap-1.5 text-xs">
             <div class="vl-tile flex items-center justify-between px-2.5 py-1.5">
-              <span class="text-ink-soft">XMP Packet</span>
-              <span class="font-mono text-[0.7rem] font-semibold" [class]="meta.hasXmp ? 'text-warn' : 'text-ok'">
+              <span class="text-ink-soft">XMP</span>
+              <span class="font-mono text-[0.6875rem] font-semibold" [class]="meta.hasXmp ? 'text-warn' : 'text-ok'">
                 {{ meta.hasXmp ? formatBytes(meta.xmpByteLength) : 'None' }}
               </span>
             </div>
             <div class="vl-tile flex items-center justify-between px-2.5 py-1.5">
               <span class="text-ink-soft">Annotations</span>
-              <span class="font-mono text-[0.7rem] font-semibold" [class]="meta.annotationCount > 0 ? 'text-warn' : 'text-ok'">
+              <span class="font-mono text-[0.6875rem] font-semibold" [class]="meta.annotationCount > 0 ? 'text-warn' : 'text-ok'">
                 {{ meta.annotationCount }}
               </span>
             </div>
             <div class="vl-tile flex items-center justify-between px-2.5 py-1.5">
               <span class="text-ink-soft">Attachments</span>
-              <span class="font-mono text-[0.7rem] font-semibold" [class]="meta.embeddedFileCount > 0 ? 'text-warn' : 'text-ok'">
+              <span class="font-mono text-[0.6875rem] font-semibold" [class]="meta.embeddedFileCount > 0 ? 'text-warn' : 'text-ok'">
                 {{ meta.embeddedFileCount }}
               </span>
             </div>
             <div class="vl-tile flex items-center justify-between px-2.5 py-1.5">
-              <span class="text-ink-soft">Form / JS</span>
+              <span class="text-ink-soft">Forms, scripts</span>
               <span
-                class="font-mono text-[0.7rem] font-semibold"
+                class="font-mono text-[0.6875rem] font-semibold"
                 [class]="meta.formFieldCount > 0 || meta.hasJavaScript ? 'text-warn' : 'text-ok'"
               >
                 {{ meta.formFieldCount }}{{ meta.hasJavaScript ? ' + JS' : '' }}
@@ -70,14 +70,14 @@ import { IconComponent } from '../ui/icon.component';
             [disabled]="studio.busy()"
             (click)="studio.scrubAllMetadata()"
           >
-            <vl-icon name="shield-check" [size]="15" />
-            <span>Scrub All Selected Metadata</span>
+            <vl-icon name="verified_user" [size]="16" />
+            <span>Scrub what is ticked</span>
           </button>
         </div>
 
         <!-- Scrubbing options -->
         <div class="flex flex-col gap-1.5 rounded-2xl border border-line/60 bg-canvas/60 p-3 text-xs">
-          <span class="vl-eyebrow mb-0.5">What gets stripped</span>
+          <span class="vl-eyebrow mb-0.5">What to scrub</span>
           @for (opt of sanitizeCheckboxes; track opt.key) {
             <label class="flex cursor-pointer items-center justify-between py-0.5 text-ink-soft hover:text-ink">
               <span>{{ opt.label }}</span>
@@ -93,7 +93,7 @@ import { IconComponent } from '../ui/icon.component';
 
         <!-- Editable Info Dictionary fields -->
         <form class="flex flex-col gap-2" (ngSubmit)="saveFields()">
-          <span class="vl-eyebrow">Document Info Dictionary</span>
+          <span class="vl-eyebrow">Document details</span>
           <label class="flex flex-col gap-1 text-xs">
             <span class="text-ink-soft">Title</span>
             <input type="text" class="vl-input py-1.5 text-xs" [ngModel]="title()" (ngModelChange)="title.set($event)" name="title" placeholder="(empty)" />
@@ -115,7 +115,7 @@ import { IconComponent } from '../ui/icon.component';
             <input type="text" class="vl-input py-1.5 text-xs" [ngModel]="creator()" (ngModelChange)="creator.set($event)" name="creator" placeholder="(empty)" />
           </label>
           <button type="submit" class="vl-btn-secondary mt-1 w-full py-1.5 text-xs" [disabled]="studio.busy()">
-            Save Metadata Changes
+            Save details
           </button>
         </form>
       }
@@ -132,13 +132,13 @@ export class MetadataPanelComponent {
   protected readonly creator = signal('');
 
   protected readonly sanitizeCheckboxes: Array<{ key: keyof SanitizeOptions; label: string }> = [
-    { key: 'scrubInfo', label: 'Info dictionary (Author, Title, Creator)' },
-    { key: 'scrubXmp', label: 'XMP XML metadata stream' },
-    { key: 'scrubAnnotations', label: 'Comments & annotations' },
-    { key: 'scrubFormFields', label: 'AcroForm fields & widgets' },
-    { key: 'scrubOutlines', label: 'Bookmarks / outlines' },
-    { key: 'scrubEmbeddedFiles', label: 'Embedded file attachments' },
-    { key: 'scrubJavaScript', label: 'Embedded JavaScript & actions' }
+    { key: 'scrubInfo', label: 'Details (author, title, creator)' },
+    { key: 'scrubXmp', label: 'XMP metadata' },
+    { key: 'scrubAnnotations', label: 'Comments and links' },
+    { key: 'scrubFormFields', label: 'Form fields (their text stays on the page)' },
+    { key: 'scrubOutlines', label: 'Bookmarks' },
+    { key: 'scrubEmbeddedFiles', label: 'Attachments' },
+    { key: 'scrubJavaScript', label: 'Scripts' }
   ];
 
   constructor() {

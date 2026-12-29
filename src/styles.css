@@ -3,7 +3,7 @@
 @tailwind utilities;
 
 /*
- * Vellum design tokens — matching Lattice's warm paper canvas, crisp white floating
+ * Vellum design tokens, matching Lattice's warm paper canvas, crisp white floating
  * panel, Lattice blue accent, soft wide shadows, and round quiet controls.
  */
 :root {
@@ -142,7 +142,7 @@
   }
 
   .vl-btn-primary {
-    @apply inline-flex items-center justify-center gap-1.5 rounded-full bg-accent px-4 py-1.5 text-sm font-semibold text-on-accent transition-all hover:brightness-95 active:scale-[0.99] disabled:pointer-events-none disabled:opacity-45;
+    @apply inline-flex items-center justify-center gap-1.5 rounded-full bg-accent px-4 py-1.5 text-sm font-semibold text-on-accent transition-colors hover:brightness-90 disabled:pointer-events-none disabled:opacity-45;
     box-shadow: var(--vl-shadow-1);
   }
 
@@ -151,7 +151,7 @@
   }
 
   .vl-btn-danger {
-    @apply inline-flex items-center justify-center gap-1.5 rounded-full bg-danger px-3.5 py-1.5 text-sm font-semibold text-white transition-all hover:brightness-95 disabled:pointer-events-none disabled:opacity-45;
+    @apply inline-flex items-center justify-center gap-1.5 rounded-full bg-danger px-3.5 py-1.5 text-sm font-semibold text-surface transition-colors hover:brightness-90 disabled:pointer-events-none disabled:opacity-45;
     box-shadow: var(--vl-shadow-1);
   }
 
@@ -169,7 +169,7 @@
   }
 
   .vl-card {
-    @apply rounded-2xl border border-line/60 bg-surface;
+    @apply rounded-2xl border border-line/50 bg-surface;
     box-shadow: var(--vl-shadow-1);
   }
 
@@ -201,7 +201,7 @@
   }
 
   .vl-ribbon-item {
-    @apply inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-sm font-medium text-ink-soft transition-all hover:text-ink;
+    @apply inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-sm font-medium text-ink-soft transition-colors hover:text-ink;
   }
 
   .vl-ribbon-item--active {
@@ -212,6 +212,31 @@
   .vl-ribbon-item--danger-active {
     @apply bg-surface font-semibold text-danger;
     box-shadow: var(--vl-shadow-1);
+  }
+
+  /*
+   * On a touch screen every control is at least 44 pixels to the finger, as in
+   * Lattice: small buttons keep their look, and an invisible margin takes the touch.
+   */
+  @media (pointer: coarse) {
+    .vl-btn,
+    .vl-btn-primary,
+    .vl-btn-secondary,
+    .vl-btn-danger,
+    .vl-ribbon-item {
+      @apply min-h-11;
+    }
+    .vl-icon-btn {
+      @apply relative;
+    }
+    .vl-icon-btn::after {
+      content: '';
+      position: absolute;
+      inset: 50% auto auto 50%;
+      width: max(100%, 44px);
+      height: max(100%, 44px);
+      transform: translate(-50%, -50%);
+    }
   }
 
   .vl-count {
@@ -239,4 +264,23 @@
     rgb(226 232 240 / 0.88) 6px,
     rgb(226 232 240 / 0.88) 12px
   );
+}
+
+/* The shared dialog, as Lattice's: it rises gently over a blurred, dimmed page. */
+.vl-dialog {
+  @apply m-auto w-[min(28rem,calc(100vw-2rem))] overflow-hidden rounded-3xl border border-line/50 bg-surface p-0 text-ink;
+  box-shadow: var(--vl-shadow-8);
+}
+.vl-dialog[open] {
+  animation: vl-rise 0.35s cubic-bezier(0.16, 1, 0.3, 1);
+}
+@keyframes vl-rise {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+.vl-dialog::backdrop {
+  background: rgb(2 6 23 / 0.6);
+  backdrop-filter: blur(4px);
 }

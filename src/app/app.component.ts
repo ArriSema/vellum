@@ -1,9 +1,10 @@
 import { ChangeDetectionStrategy, Component, ElementRef, HostListener, inject, signal, viewChild } from '@angular/core';
 import { PdfStudioService } from './engine/pdf-worker.service';
-import { IconComponent } from './ui/icon.component';
+import { IconComponent } from './ui/icon/icon.component';
 import { LogoComponent } from './ui/logo.component';
 import { ThemeService } from './ui/theme.service';
 import { ToastHostComponent } from './ui/toast-host.component';
+import { ToastService } from './ui/toast.service';
 import { MetadataPanelComponent } from './workspace/metadata-panel.component';
 import { PageOrganizerComponent } from './workspace/page-organizer.component';
 import { PageRailComponent } from './workspace/page-rail.component';
@@ -63,15 +64,14 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
           <!-- Welcome / Dropzone inside the floating panel -->
           <section class="vl-panel flex flex-1 flex-col items-center justify-center overflow-y-auto p-6 sm:p-10">
             <div class="flex w-full max-w-2xl flex-col items-center text-center">
-              <vl-logo variant="mark" [size]="52" class="mb-5 shadow-md rounded-[14px]" />
+              <vl-logo variant="mark" [size]="56" class="mb-5" />
 
-              <h1 class="font-display text-3xl font-bold tracking-tight text-ink sm:text-4xl">
-                True PDF redaction &amp; editing
+              <h1 class="font-display text-title text-ink">
+                PDF redaction and editing
               </h1>
               <p class="mt-3 max-w-xl text-base leading-relaxed text-ink-soft">
-                Permanently strip sensitive text, intersecting image pixels, and hidden metadata using
-                <span class="font-medium text-ink">MuPDF WebAssembly</span> — completely offline in your browser.
-                Your documents never leave this device.
+                Remove sensitive text, image pixels and hidden metadata from a PDF for good, and edit what is left.
+                It all happens in your browser: your documents never leave this device.
               </p>
 
               <!-- Primary actions -->
@@ -83,7 +83,7 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
                   [disabled]="studio.busy()"
                   (click)="triggerOpenFile()"
                 >
-                  <vl-icon name="upload" [size]="18" />
+                  <vl-icon name="upload_file" [size]="18" />
                   <span>Open PDF</span>
                 </button>
 
@@ -94,26 +94,26 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
                   [disabled]="studio.busy()"
                   (click)="studio.loadSample()"
                 >
-                  <vl-icon name="sparkles" [size]="17" />
-                  <span>Try Confidential Sample PDF</span>
+                  <vl-icon name="description" [size]="18" />
+                  <span>Try the sample</span>
                 </button>
               </div>
 
               <p class="mt-3 text-xs text-ink-faint">
-                Or drop any <span class="font-mono">.pdf</span> file anywhere in this window
+                Or drop a PDF anywhere in this window
               </p>
 
-              <!-- Calm Lattice-style Bento overview of core tools -->
+              <!-- What Vellum does, in Lattice's tinted panel of white tiles -->
               <div class="vl-bento mt-9 w-full p-3 text-left">
                 <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                   <div class="vl-tile flex items-start gap-3 p-4">
                     <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-danger-soft text-danger">
-                      <vl-icon name="blackout" [size]="18" />
+                      <vl-icon name="ink_marker" [size]="18" />
                     </div>
                     <div>
-                      <h2 class="font-display text-sm font-semibold text-ink">Blackout &amp; Erase</h2>
+                      <h2 class="font-display text-sm font-semibold text-ink">Blackout and erase</h2>
                       <p class="mt-0.5 text-xs leading-5 text-ink-soft">
-                        Irreversibly strip underlying glyphs, vectors, and image pixels — burn a solid labeled box or erase cleanly.
+                        Take out the text, drawing and image pixels underneath, and leave a labelled box or a clean gap.
                       </p>
                     </div>
                   </div>
@@ -123,33 +123,33 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
                       <vl-icon name="search" [size]="18" />
                     </div>
                     <div>
-                      <h2 class="font-display text-sm font-semibold text-ink">Search &amp; Redact</h2>
+                      <h2 class="font-display text-sm font-semibold text-ink">Search and redact</h2>
                       <p class="mt-0.5 text-xs leading-5 text-ink-soft">
-                        Find exact phrases, regex, or PII presets (emails, IDs, cards, phones) across every page and redact in one click.
+                        Find a phrase, a pattern, or emails, phone, ID and card numbers on every page, and mark them all at once.
                       </p>
                     </div>
                   </div>
 
                   <div class="vl-tile flex items-start gap-3 p-4">
                     <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-accent-soft text-accent">
-                      <vl-icon name="text" [size]="18" />
+                      <vl-icon name="text_fields" [size]="18" />
                     </div>
                     <div>
-                      <h2 class="font-display text-sm font-semibold text-ink">In-Place Text Editing</h2>
+                      <h2 class="font-display text-sm font-semibold text-ink">Edit text in place</h2>
                       <p class="mt-0.5 text-xs leading-5 text-ink-soft">
-                        Click existing lines to replace text directly in the PDF stream, or place new text blocks with font &amp; size controls.
+                        Click a line to replace its words, or click an empty spot to add new text.
                       </p>
                     </div>
                   </div>
 
                   <div class="vl-tile flex items-start gap-3 p-4">
                     <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-ok-soft text-ok">
-                      <vl-icon name="shield-check" [size]="18" />
+                      <vl-icon name="verified_user" [size]="18" />
                     </div>
                     <div>
-                      <h2 class="font-display text-sm font-semibold text-ink">Pages &amp; Metadata Scrubber</h2>
+                      <h2 class="font-display text-sm font-semibold text-ink">Pages and metadata</h2>
                       <p class="mt-0.5 text-xs leading-5 text-ink-soft">
-                        Reorder, rotate, merge, or delete pages, then scrub Info fields, XMP streams, annotations, and revision history.
+                        Reorder, rotate, merge or delete pages, and scrub author details, comments, bookmarks and attachments.
                       </p>
                     </div>
                   </div>
@@ -164,9 +164,9 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
           }
 
           <!-- Main Floating Rounded White Panel -->
-          <div class="vl-panel flex min-w-0 flex-1 overflow-hidden">
+          <div class="vl-panel flex min-w-0 flex-1 flex-col overflow-hidden md:flex-row">
             <!-- Center Stage: either Page Organizer or Interactive PDF Canvas -->
-            <div class="relative min-w-0 flex-1 overflow-hidden">
+            <div class="relative min-h-0 min-w-0 flex-1 overflow-hidden">
               @if (studio.activeTool() === 'pages') {
                 <vl-page-organizer (mergeRequested)="triggerMergeFile()" />
               } @else {
@@ -174,10 +174,10 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
               }
             </div>
 
-            <!-- Contextual Right Inspector (only when not in full-bleed Page Organizer) -->
+            <!-- Contextual inspector: at the right, or below the page on a phone (only when not in full-bleed Page Organizer) -->
             @if (studio.activeTool() !== 'pages') {
               <aside
-                class="hidden w-80 flex-none flex-col border-l border-line/70 bg-surface md:flex"
+                class="flex h-2/5 w-full flex-none flex-col border-t border-line/70 bg-surface md:h-auto md:w-80 md:border-l md:border-t-0"
                 aria-label="Tool inspector"
               >
                 @switch (studio.activeTool()) {
@@ -202,9 +202,9 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
         <div
           class="pointer-events-none fixed inset-3 z-50 flex flex-col items-center justify-center rounded-3xl border-2 border-dashed border-accent bg-accent-soft/90 backdrop-blur-sm"
         >
-          <vl-icon name="upload" [size]="40" class="text-accent" />
-          <p class="mt-3 font-display text-xl font-bold text-accent">Drop PDF to open in Vellum</p>
-          <p class="mt-1 text-sm text-ink-soft">Processed 100% locally via MuPDF WASM</p>
+          <vl-icon name="upload_file" [size]="40" class="text-accent" />
+          <p class="mt-3 font-display text-xl font-bold text-accent">Drop the PDF to open it</p>
+          <p class="mt-1 text-sm text-ink-soft">It stays on this device</p>
         </div>
       }
 
@@ -214,10 +214,22 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
           class="fixed right-5 top-16 z-40 flex items-center gap-2 rounded-full border border-line bg-surface px-4 py-2 text-xs font-medium text-ink shadow-lg"
           role="status"
         >
-          <span class="h-2.5 w-2.5 animate-pulse rounded-full bg-accent"></span>
+          <span class="h-2.5 w-2.5 rounded-full bg-accent"></span>
           <span>{{ studio.busyLabel() || 'Working…' }}</span>
         </div>
       }
+
+      <!-- Asked before work that has not been exported is lost -->
+      <dialog #leaveDialog class="vl-dialog" aria-labelledby="leave-title" (close)="answerLeave()">
+        <div class="px-6 py-5">
+          <h2 id="leave-title" class="text-base font-bold">Close without exporting?</h2>
+          <p class="mt-1 text-sm text-ink-soft">Your changes to {{ studio.filename() }} have not been exported, and will be lost.</p>
+        </div>
+        <footer class="flex flex-wrap justify-end gap-2 border-t border-line px-6 py-4">
+          <button type="button" class="vl-btn-secondary" (click)="leaveDialog.close()">Keep working</button>
+          <button type="button" class="vl-btn-danger" (click)="leaveDialog.close('discard')">Close and lose them</button>
+        </footer>
+      </dialog>
 
       <vl-toast-host />
     </div>
@@ -230,6 +242,9 @@ export class AppComponent {
 
   private readonly openFileInput = viewChild<ElementRef<HTMLInputElement>>('openFileInput');
   private readonly mergeFileInput = viewChild<ElementRef<HTMLInputElement>>('mergeFileInput');
+  private readonly leaveDialog = viewChild.required<ElementRef<HTMLDialogElement>>('leaveDialog');
+  private readonly toast = inject(ToastService);
+  private afterLeaving: (() => void) | null = null;
   protected readonly draggingFile = signal(false);
 
   protected triggerOpenFile(): void {
@@ -241,9 +256,32 @@ export class AppComponent {
   }
 
   protected onHomeClick(): void {
-    if (this.studio.hasDocument()) {
-      this.studio.closeDocument();
+    if (this.studio.hasDocument() && !this.studio.busy()) {
+      this.leaveThen(() => this.studio.closeDocument());
     }
+  }
+
+  /** Does something that closes the document, asking first if work in it would be lost. */
+  private leaveThen(next: () => void): void {
+    if (!this.studio.unsaved()) {
+      next();
+      return;
+    }
+    this.afterLeaving = next;
+    const dialog = this.leaveDialog().nativeElement;
+    dialog.returnValue = '';
+    dialog.showModal();
+  }
+
+  protected answerLeave(): void {
+    const next = this.afterLeaving;
+    this.afterLeaving = null;
+    if (this.leaveDialog().nativeElement.returnValue === 'discard') next?.();
+  }
+
+  @HostListener('window:beforeunload', ['$event'])
+  protected onBeforeUnload(event: BeforeUnloadEvent): void {
+    if (this.studio.unsaved()) event.preventDefault();
   }
 
   protected onOpenFileSelected(event: Event): void {
@@ -251,7 +289,7 @@ export class AppComponent {
     const file = input.files?.[0];
     input.value = '';
     if (file) {
-      void this.studio.openFile(file);
+      this.leaveThen(() => void this.studio.openFile(file));
     }
   }
 
@@ -271,7 +309,8 @@ export class AppComponent {
   }
 
   protected onDragLeave(event: DragEvent): void {
-    if (event.currentTarget === event.target) {
+    // Leaving for somewhere outside this window, not for another part of the page.
+    if (!event.relatedTarget) {
       this.draggingFile.set(false);
     }
   }
@@ -281,7 +320,9 @@ export class AppComponent {
     this.draggingFile.set(false);
     const file = event.dataTransfer?.files?.[0];
     if (file && (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf'))) {
-      void this.studio.openFile(file);
+      this.leaveThen(() => void this.studio.openFile(file));
+    } else if (file) {
+      this.toast.show('Only PDF files can be opened.', 'danger');
     }
   }
 

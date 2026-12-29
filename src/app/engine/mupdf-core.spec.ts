@@ -211,3 +211,265 @@ describe('MuPdfCore — True Redaction & PDF Editing Engine', () => {
     expect(scrubbed.summary.metadata.annotationCount).toBe(0);
   });
 });
+
+/** A one-page PDF drawn from the given content, with Helvetica as /F1; `extra` can add to it. */
+function pdf(content: string, extra?: (doc: mupdf.PDFDocument, page: mupdf.PDFObject) => void): Uint8Array {
+  const doc = new mupdf.PDFDocument();
+  const resources = doc.newDictionary();
+  const fonts = doc.newDictionary();
+  fonts.put('F1', doc.addSimpleFont(new mupdf.Font('Helvetica')));
+  resources.put('Font', fonts);
+  doc.insertPage(-1, doc.addPage([0, 0, 612, 792], 0, resources, content));
+  extra?.(doc, doc.findPage(0));
+  return new Uint8Array(doc.saveToBuffer('').asUint8Array());
+}
+const line = (y: number, text: string, x = 56) => `BT /F1 11 Tf ${x} ${y} Td (${text}) Tj ET\n`;
+const open = (bytes: Uint8Array) => mupdf.Document.openDocument(bytes, 'application/pdf').asPDF()!;
+/** Everything in the file, uncompressed, to look for what should have gone. */
+const raw = (bytes: Uint8Array) => new TextDecoder('latin1').decode(open(bytes).saveToBuffer('decompress').asUint8Array());
+function load(bytes: Uint8Array): MuPdfCore {
+  const core = new MuPdfCore(mupdf);
+  core.loadBytes(bytes);
+  return core;
+}
+const region = (rect: [number, number, number, number], extra: Partial<RedactionMark> = {}): RedactionMark => ({
+  id: 'r', pageIndex: 0, rect, mode: 'blackout', colorHex: '#000000', label: '', source: 'manual', ...extra
+});
+const find = (core: MuPdfCore, query: string, extra: Partial<RedactionMark> = {}): RedactionMark[] =>
+  core.searchDocument(query, { regex: false, caseSensitive: false }).map((m) => ({
+    ...region(m.rect), pageIndex: m.pageIndex, source: 'search', matchedText: m.text, textRects: m.textRects, ...extra
+  }));
+function pixel(core: MuPdfCore, x: number, y: number): number[] {
+  const pix = open(core.getBytes()).loadPage(0).toPixmap(mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, false, true);
+  const at = (y * pix.getWidth() + x) * 3;
+  return Array.from(pix.getPixels().slice(at, at + 3));
+}
+
+describe('what redaction removes', () => {
+  it('leaves the neighbouring letters and the lines close above and below a match', () => {
+    const core = load(pdf(line(700, 'line one keep') + line(689, 'SECRET') + line(678, 'line three keep') + line(600, 'abc123xyz')));
+    core.applyEditsAndRedactions([...find(core, 'SECRET'), ...find(core, '123')], []);
+    const text = core.extractPageText(0);
+    expect(text).toContain('line one keep');
+    expect(text).toContain('line three keep');
+    expect(text).toMatch(/abc\s*xyz/);
+    expect(text).not.toMatch(/SECRET|123/);
+  });
+
+  it('removes a match set vertically, first letter to last', () => {
+    const core = load(pdf('BT /F1 11 Tf 0 1 -1 0 300 400 Tm (SECRETWORD) Tj ET'));
+    const { bytes, verification } = core.applyEditsAndRedactions(find(core, 'SECRETWORD'), []);
+    expect(verification.verified).toBe(true);
+    expect(load(bytes).extractPageText(0).trim()).toBe('');
+  });
+
+  it('removes the second copy of the words that a tagged PDF keeps', () => {
+    const bytes = pdf(`/Span <</ActualText (SECRET \\(NAME\\))/E <534543524554>>> BDC\n${line(700, 'SECRET NAME')}EMC\n`, (doc, page) => {
+      const root = doc.getTrailer().get('Root');
+      const tag = doc.newDictionary();
+      tag.put('S', doc.newName('P'));
+      tag.put('Pg', page);
+      tag.put('Alt', doc.newString('SECRET NAME'));
+      const tree = doc.newDictionary();
+      tree.put('K', doc.addObject(tag));
+      root.put('StructTreeRoot', doc.addObject(tree));
+    });
+    const core = load(bytes);
+    const result = core.applyEditsAndRedactions([region([50, 75, 250, 105])], []);
+    expect(raw(result.bytes)).not.toMatch(/SECRET|534543524554/i);
+    expect(result.verification.verified).toBe(true);
+  });
+
+  it('removes comments, links and form fields under a mark, and keeps the rest', () => {
+    const bytes = pdf(line(700, 'mail bob here'), (doc) => {
+      const page = doc.loadPage(0);
+      page.createLink([50, 80, 200, 100], 'mailto:bob@secret.example');
+      const note = page.createAnnotation('Text');
+      note.setRect([60, 82, 75, 97]);
+      note.setContents('NOTESECRET');
+      const far = page.createAnnotation('Text');
+      far.setRect([400, 400, 420, 420]);
+      far.setContents('FARNOTE');
+      const widget = doc.newDictionary();
+      widget.put('Type', doc.newName('Annot'));
+      widget.put('Subtype', doc.newName('Widget'));
+      widget.put('FT', doc.newName('Tx'));
+      widget.put('T', doc.newString('account'));
+      widget.put('V', doc.newString('FIELDSECRET'));
+      const rect = doc.newArray();
+      [56, 690, 256, 710].forEach((n) => rect.push(doc.newInteger(n)));
+      widget.put('Rect', rect);
+      const ref = doc.addObject(widget);
+      doc.findPage(0).get('Annots').push(ref);
+      const fields = doc.newArray();
+      fields.push(ref);
+      const form = doc.newDictionary();
+      form.put('Fields', fields);
+      doc.getTrailer().get('Root').put('AcroForm', form);
+    });
+    const core = load(bytes);
+    expect(core.getSummary().metadata.formFieldCount).toBe(1);
+    const result = core.applyEditsAndRedactions([region([50, 75, 260, 105], { label: 'PII' })], []);
+    const left = raw(result.bytes);
+    expect(left).not.toMatch(/bob@secret|NOTESECRET|FIELDSECRET/);
+    expect(left).toContain('FARNOTE');
+    expect(result.summary.metadata.annotationCount).toBe(1);
+  });
+
+  it('draws the box in its colour with the label whole, and checks what is under it', () => {
+    const core = load(pdf(line(700, 'Secret')));
+    const result = core.applyEditsAndRedactions([region([50, 80, 100, 100], { label: 'CONFIDENTIAL', colorHex: '#2B5FA8' })], []);
+    expect(core.extractPageText(0).trim()).toBe('CONFIDENTIAL');
+    expect(pixel(core, 51, 98)).toEqual([43, 95, 168]);
+    expect(result.verification).toMatchObject({ verified: true, checkedRegions: 1, leakedRegions: 0 });
+  });
+
+  it('says so when a redacted word is still in the file’s hidden data, and not once that is scrubbed', () => {
+    const first = new MuPdfCore(mupdf);
+    first.loadSampleDocument();
+    const kept = first.applyEditsAndRedactions(find(first, 'Thabo Mokoena'), []);
+    expect(kept.verification.hiddenTerms).toEqual(['Thabo Mokoena']);
+    expect(kept.verification.verified).toBe(false);
+
+    const second = new MuPdfCore(mupdf);
+    second.loadSampleDocument();
+    const scrubbed = second.applyEditsAndRedactions(find(second, 'Thabo Mokoena'), [], DEFAULT_SANITIZE_OPTIONS);
+    expect(scrubbed.verification.verified).toBe(true);
+    expect(raw(scrubbed.bytes)).not.toContain('Mokoena');
+  });
+
+  it('finds redacted words in XMP metadata', () => {
+    const core = new MuPdfCore(mupdf);
+    core.loadSampleDocument();
+    const result = core.applyEditsAndRedactions([region([0, 0, 1, 1], { matchedText: 'A. van der Merwe' })], [], {
+      ...DEFAULT_SANITIZE_OPTIONS,
+      scrubXmp: false
+    });
+    expect(result.verification.hiddenTerms).toEqual(['A. van der Merwe']);
+  });
+});
+
+describe('search', () => {
+  it('finds a phrase across a line break or a non-breaking space', () => {
+    const core = load(pdf(line(700, 'signed by Thabo') + line(686, 'Mokoena today') + line(600, 'also Thabo\\240Mokoena')));
+    const marks = find(core, 'Thabo Mokoena');
+    expect(marks.map((m) => m.matchedText!.replace(/\u00a0/g, ' ')).sort()).toEqual(['Mokoena', 'Thabo', 'Thabo Mokoena']);
+    core.applyEditsAndRedactions(marks, []);
+    expect(core.extractPageText(0)).not.toMatch(/Thabo|Mokoena/);
+    expect(core.extractPageText(0)).toContain('signed by');
+  });
+
+  it('takes whole values, and no ordinary words, for the ready-made patterns', () => {
+    const lines = [
+      'Reference number 42 and the Accountant', 'ID 8804195124083', 'Due R 148500.00 now', 'Call +44 20 7946 0958',
+      'or 020 7946 0958', 'or \\(212\\) 555-0187', 'or 082 555 0194', 'IBAN GB82 WEST 1234 5698 7654 32',
+      'Amex 3782 822463 10005', 'card 4532891044217789', 'REF-2026-88412-ZA'
+    ];
+    const core = load(pdf(lines.map((l, i) => line(700 - i * 20, l)).join('')));
+    const hits = (id: string) => {
+      const preset = PII_PRESETS.find((p) => p.id === id)!;
+      return core.searchDocument(preset.pattern, { regex: true, caseSensitive: !!preset.caseSensitive }).map((m) => m.text);
+    };
+    expect(hits('phone')).toEqual(['+44 20 7946 0958', '020 7946 0958', '(212) 555-0187', '082 555 0194']);
+    expect(hits('id-number')).toEqual(['8804195124083']);
+    expect(hits('card')).toEqual(['3782 822463 10005', '4532891044217789']);
+    expect(hits('account')).toEqual(['GB82 WEST 1234 5698 7654 32', 'REF-2026-88412-ZA']);
+    expect(hits('currency')).toEqual(['R 148500.00']);
+  });
+});
+
+describe('text edits', () => {
+  const replace = (core: MuPdfCore, text: string): TextEditItem => {
+    const old = core.getPageStructure(0).lines[0];
+    return { id: 't', pageIndex: 0, kind: 'replace', originalRect: old.rect, rect: old.rect, text, font: 'Helv', fontSize: 11, colorHex: '#000000' };
+  };
+
+  it('keeps every word of a replacement longer than the old line', () => {
+    const core = load(pdf(line(700, 'short')));
+    const text = `${'a much longer sentence that has to wrap '.repeat(5)}ENDWORD`;
+    core.applyEditsAndRedactions([], [replace(core, text)]);
+    expect(core.extractPageText(0).replace(/\s+/g, ' ').trim()).toBe(text);
+  });
+
+  it('sets a replacement on the line the old words stood on', () => {
+    const core = load(pdf(line(700, 'before')));
+    const old = core.getPageStructure(0).lines[0].rect;
+    core.applyEditsAndRedactions([], [replace(core, 'before')]);
+    core.getPageStructure(0).lines[0].rect.forEach((v, i) => expect(Math.abs(v - old[i])).toBeLessThan(0.6));
+  });
+
+  it('keeps the coloured panel behind a replaced line, and the document’s comments as comments', () => {
+    const core = load(
+      pdf(`0.8 0.9 1 rg 40 600 400 150 re f 0 g\n${line(700, 'on panel')}`, (doc) => {
+        const note = doc.loadPage(0).createAnnotation('Text');
+        note.setRect([400, 400, 420, 420]);
+        note.setContents('Please check');
+      })
+    );
+    const before = pixel(core, 300, 180);
+    const result = core.applyEditsAndRedactions([], [replace(core, 'edited')]);
+    expect(pixel(core, 300, 180)).toEqual(before);
+    expect(result.summary.metadata.annotationCount).toBe(1);
+    expect(core.extractPageText(0)).toContain('edited');
+  });
+});
+
+describe('documents and pages', () => {
+  it('keeps the open document when a password-protected one is refused', () => {
+    const locked = new Uint8Array(open(pdf(line(700, 'locked'))).saveToBuffer('encrypt=aes-256,user-password=a,owner-password=b').asUint8Array());
+    const core = load(pdf(line(700, 'first')));
+    expect(() => core.loadBytes(locked)).toThrow(/password/);
+    expect(() => core.mergePdfBytes(locked)).toThrow(/password/);
+    expect(core.extractPageText(0)).toContain('first');
+  });
+
+  it('makes a duplicate that is a page of its own', () => {
+    const core = load(pdf(line(700, 'SECRET')));
+    core.duplicatePage(0);
+    expect(core.rotatePage(0, 90).summary.pages.map((p) => p.rotation)).toEqual([90, 0]);
+    core.rotatePage(0, -90);
+    core.applyEditsAndRedactions([region([50, 75, 250, 105])], []);
+    expect(core.extractPageText(0)).not.toContain('SECRET');
+    expect(core.extractPageText(1)).toContain('SECRET');
+  });
+
+  it('leaves nothing of a deleted page in the file, even when a tag still points at it', () => {
+    const core = load(
+      pdf(line(700, 'PAGEONE'), (doc) => {
+        doc.graftPage(-1, open(pdf(line(700, 'DELETEDSECRET'))), 0);
+        const tag = doc.newDictionary();
+        tag.put('S', doc.newName('P'));
+        tag.put('Pg', doc.findPage(1));
+        tag.put('ActualText', doc.newString('TAGSECRET'));
+        const tree = doc.newDictionary();
+        tree.put('K', doc.addObject(tag));
+        doc.getTrailer().get('Root').put('StructTreeRoot', doc.addObject(tree));
+      })
+    );
+    expect(raw(core.deletePage(1).bytes)).not.toMatch(/DELETEDSECRET|TAGSECRET/);
+  });
+
+  it('scrubs attachments and metadata wherever they hang, and flattens form fields onto the page', () => {
+    const bytes = pdf(line(700, 'x'), (doc, page) => {
+      const file = doc.addEmbeddedFile('a.xml', 'text/xml', new mupdf.Buffer('FILESECRET'), new Date(), new Date(), false);
+      const list = doc.newArray();
+      list.push(file);
+      doc.getTrailer().get('Root').put('AF', list);
+      const type = doc.newDictionary();
+      type.put('Type', doc.newName('Metadata'));
+      type.put('Subtype', doc.newName('XML'));
+      page.put('Metadata', doc.addStream('XMPSECRET', type));
+      const piece = doc.newDictionary();
+      piece.put('App', doc.newString('PIECESECRET'));
+      page.put('PieceInfo', piece);
+      // A resource that happens to share a name with a key that is scrubbed.
+      page.get('Resources').get('Font').put('AA', page.get('Resources').get('Font').get('F1'));
+    });
+    const core = load(bytes);
+    expect(core.getSummary().metadata.embeddedFileCount).toBe(1);
+    const result = core.scrubMetadata(DEFAULT_SANITIZE_OPTIONS);
+    expect(raw(result.bytes)).not.toMatch(/FILESECRET|XMPSECRET|PIECESECRET/);
+    expect(core.extractPageText(0)).toContain('x');
+    expect(open(result.bytes).findPage(0).getInheritable('Resources').get('Font').get('AA').isNull()).toBe(false);
+  });
+});

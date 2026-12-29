@@ -1,8 +1,8 @@
-import { ChangeDetectionStrategy, Component, ElementRef, computed, inject, signal, viewChild } from '@angular/core';
+import { ChangeDetectionStrategy, Component, ElementRef, computed, effect, inject, signal, viewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { PageTextLine, PdfFontFamily, PdfRect, RedactionMark, SearchMatch, TextEditItem } from '../engine/pdf-models';
 import { PdfStudioService } from '../engine/pdf-worker.service';
-import { IconComponent } from '../ui/icon.component';
+import { IconComponent } from '../ui/icon/icon.component';
 
 interface ActiveTextDraft {
   editingId?: string;
@@ -23,11 +23,11 @@ interface ActiveTextDraft {
   template: `
     <div class="relative flex h-full w-full flex-col overflow-hidden bg-canvas/55">
       <!-- Scrollable page stage -->
-      <div class="flex flex-1 items-start justify-center overflow-auto px-6 pb-20 pt-6">
+      <div class="flex flex-1 items-start overflow-auto px-6 pb-20 pt-6">
         @if (studio.activePage(); as page) {
           <div
             #pageFrame
-            class="relative select-none bg-white shadow-lg ring-1 ring-line/70 transition-[width,height] duration-150"
+            class="relative mx-auto flex-none select-none bg-white shadow-lg ring-1 ring-line/70 transition-[width,height] duration-150"
             [style.width.px]="displayWidth()"
             [style.height.px]="displayHeight()"
             [class.cursor-crosshair]="studio.activeTool() === 'blackout' || studio.activeTool() === 'erase'"
@@ -35,6 +35,7 @@ interface ActiveTextDraft {
             (pointerdown)="onStagePointerDown($event)"
             (pointermove)="onStagePointerMove($event)"
             (pointerup)="onStagePointerUp($event)"
+            (pointercancel)="dragStart = null; dragRect.set(null)"
           >
             <!-- Rendered MuPDF page bitmap -->
             @if (studio.activePageImageUrl(); as imgUrl) {
@@ -60,7 +61,7 @@ interface ActiveTextDraft {
                   [style.width.%]="toWidthPct(img.rect)"
                   [style.height.%]="toHeightPct(img.rect)"
                 >
-                  <span class="absolute -top-4 left-0 rounded bg-accent px-1 py-0.5 text-[0.5625rem] font-semibold uppercase tracking-wide text-white">
+                  <span class="absolute -top-4 left-0 rounded bg-accent px-1 text-[0.6875rem] font-medium leading-4 text-on-accent">
                     Image
                   </span>
                 </div>
@@ -119,11 +120,11 @@ interface ActiveTextDraft {
                 (click)="studio.selectedRedactionId.set(mark.id)"
               >
                 @if (mark.mode === 'blackout' && mark.label) {
-                  <span class="truncate px-1 font-sans text-[0.625rem] font-bold uppercase tracking-wider text-white drop-shadow">
+                  <span class="truncate px-1 font-sans text-[0.6875rem] font-bold uppercase tracking-wider text-white drop-shadow">
                     {{ mark.label }}
                   </span>
                 } @else if (mark.mode === 'erase') {
-                  <span class="truncate rounded bg-white/90 px-1 text-[0.5625rem] font-bold uppercase tracking-wider text-danger">
+                  <span class="truncate rounded bg-white/90 px-1 text-[0.6875rem] font-bold uppercase tracking-wider text-danger">
                     Erase
                   </span>
                 }
@@ -147,7 +148,7 @@ interface ActiveTextDraft {
                     (click)="removeMark(mark.id, $event)"
                     aria-label="Remove staged redaction"
                   >
-                    <vl-icon name="x" [size]="12" />
+                    <vl-icon name="close" [size]="14" />
                   </button>
                 </div>
               </div>
@@ -177,11 +178,11 @@ interface ActiveTextDraft {
 
                 <button
                   type="button"
-                  class="absolute -right-2 -top-2 hidden h-5 w-5 items-center justify-center rounded-full bg-danger text-white shadow group-hover:flex"
+                  class="absolute -right-2 -top-2 hidden h-5 w-5 items-center justify-center rounded-full bg-danger text-surface shadow group-hover:flex"
                   (click)="removeTextEdit(edit.id, $event)"
                   aria-label="Remove staged text edit"
                 >
-                  <vl-icon name="x" [size]="11" />
+                  <vl-icon name="close" [size]="14" />
                 </button>
               </div>
             }
@@ -213,10 +214,10 @@ interface ActiveTextDraft {
               >
                 <div class="mb-2 flex items-center justify-between">
                   <span class="vl-eyebrow text-accent">
-                    {{ draft.kind === 'replace' ? 'Edit Existing Text' : 'Add Text Block' }}
+                    {{ draft.kind === 'replace' ? 'Edit text' : 'Add text' }}
                   </span>
                   <button type="button" class="vl-icon-btn h-6 w-6" (click)="textDraft.set(null)" aria-label="Close">
-                    <vl-icon name="x" [size]="14" />
+                    <vl-icon name="close" [size]="16" />
                   </button>
                 </div>
 
@@ -265,8 +266,8 @@ interface ActiveTextDraft {
                     [disabled]="!draft.text.trim()"
                     (click)="commitTextDraft()"
                   >
-                    <vl-icon name="check" [size]="14" />
-                    <span>Stage Text</span>
+                    <vl-icon name="check" [size]="16" />
+                    <span>Stage</span>
                   </button>
                 </div>
               </div>
@@ -288,7 +289,7 @@ interface ActiveTextDraft {
             title="Previous page"
             aria-label="Previous page"
           >
-            <vl-icon name="chevron-left" [size]="15" />
+            <vl-icon name="chevron_left" [size]="16" />
           </button>
           <span class="min-w-[4.5rem] text-center font-medium text-ink-soft">
             {{ studio.activePageIndex() + 1 }} / {{ studio.pages().length }}
@@ -301,7 +302,7 @@ interface ActiveTextDraft {
             title="Next page"
             aria-label="Next page"
           >
-            <vl-icon name="chevron-right" [size]="15" />
+            <vl-icon name="chevron_right" [size]="16" />
           </button>
 
           <span class="mx-1 h-4 w-px bg-line"></span>
@@ -313,7 +314,7 @@ interface ActiveTextDraft {
             title="Zoom out"
             aria-label="Zoom out"
           >
-            <vl-icon name="zoom-out" [size]="15" />
+            <vl-icon name="zoom_out" [size]="16" />
           </button>
           <span class="min-w-[2.75rem] text-center font-mono text-[0.75rem] text-ink-soft">
             {{ zoomPct() }}%
@@ -325,7 +326,7 @@ interface ActiveTextDraft {
             title="Zoom in"
             aria-label="Zoom in"
           >
-            <vl-icon name="zoom-in" [size]="15" />
+            <vl-icon name="zoom_in" [size]="16" />
           </button>
           <button
             type="button"
@@ -334,7 +335,7 @@ interface ActiveTextDraft {
             title="Reset zoom"
             aria-label="Reset zoom"
           >
-            <vl-icon name="fit" [size]="14" />
+            <vl-icon name="fit_screen" [size]="16" />
           </button>
         </div>
       }
@@ -345,9 +346,25 @@ export class PdfCanvasComponent {
   protected readonly studio = inject(PdfStudioService);
   protected readonly Math = Math;
 
+  /** Which page is on screen and how it lies. Applying changes leaves it as it was, and so leaves a draft open. */
+  private readonly pageInView = computed(
+    () => `${this.studio.activePageIndex()} of ${this.studio.pages().length}, ${this.studio.activePage()?.rotation}`
+  );
+
+  constructor() {
+    // A draft belongs to the page and tool it was started with: carried to another page, it would replace the wrong words.
+    effect(() => {
+      this.pageInView();
+      this.studio.activeTool();
+      this.textDraft.set(null);
+      this.dragStart = null;
+      this.dragRect.set(null);
+    });
+  }
+
   private readonly pageFrame = viewChild<ElementRef<HTMLDivElement>>('pageFrame');
 
-  private dragStart: [number, number] | null = null;
+  protected dragStart: [number, number] | null = null;
   protected readonly dragRect = signal<PdfRect | null>(null);
   protected readonly textDraft = signal<ActiveTextDraft | null>(null);
 
@@ -395,7 +412,7 @@ export class PdfCanvasComponent {
   }
 
   protected onStagePointerDown(event: PointerEvent): void {
-    if (event.button !== 0) return;
+    if (event.button !== 0 || this.studio.busy()) return;
     const tool = this.studio.activeTool();
     const pt = this.clientToPdfPoint(event);
     if (!pt) return;

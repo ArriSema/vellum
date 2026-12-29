@@ -1,6 +1,6 @@
 import { ChangeDetectionStrategy, Component, inject, output } from '@angular/core';
 import { PdfStudioService } from '../engine/pdf-worker.service';
-import { IconComponent } from '../ui/icon.component';
+import { IconComponent } from '../ui/icon/icon.component';
 
 @Component({
   selector: 'vl-page-rail',
@@ -18,14 +18,14 @@ import { IconComponent } from '../ui/icon.component';
           type="button"
           class="vl-icon-btn h-6 w-6"
           (click)="studio.setTool('pages')"
-          title="Open full Page Organizer"
-          aria-label="Open Page Organizer"
+          title="All pages"
+          aria-label="All pages"
         >
-          <vl-icon name="pages" [size]="14" />
+          <vl-icon name="grid_view" [size]="16" />
         </button>
       </div>
 
-      <div class="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-0.5 pb-2">
+      <div class="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-0.5 pb-2 pt-0.5">
         @for (page of studio.pages(); track page.index) {
           <div
             class="group relative flex flex-col items-center gap-1.5 rounded-2xl p-2 transition-all"
@@ -37,7 +37,7 @@ import { IconComponent } from '../ui/icon.component';
           >
             <button
               type="button"
-              class="relative w-full overflow-hidden rounded-xl border border-line/70 bg-white shadow-sm"
+              class="relative w-full overflow-hidden rounded-md border border-line/70 bg-white shadow-sm"
               (click)="studio.selectPage(page.index)"
               [attr.aria-current]="studio.activePageIndex() === page.index ? 'page' : null"
             >
@@ -56,7 +56,7 @@ import { IconComponent } from '../ui/icon.component';
 
               @if (pendingCountForPage(page.index) > 0) {
                 <span
-                  class="absolute right-1.5 top-1.5 rounded-full bg-danger px-1.5 py-0.5 text-[0.625rem] font-bold leading-none text-white shadow-sm"
+                  class="absolute right-1.5 top-1.5 rounded-full bg-danger px-1.5 py-0.5 text-[0.6875rem] font-bold leading-none text-surface shadow-sm"
                 >
                   {{ pendingCountForPage(page.index) }}
                 </span>
@@ -77,19 +77,20 @@ import { IconComponent } from '../ui/icon.component';
                   class="vl-icon-btn h-6 w-6"
                   (click)="studio.rotatePage(page.index, 90)"
                   title="Rotate 90° clockwise"
+                  [disabled]="studio.busy()"
                   aria-label="Rotate page"
                 >
-                  <vl-icon name="rotate-right" [size]="13" />
+                  <vl-icon name="rotate_right" [size]="14" />
                 </button>
                 <button
                   type="button"
                   class="vl-icon-btn h-6 w-6 hover:text-danger"
-                  [disabled]="studio.pages().length <= 1"
+                  [disabled]="studio.pages().length <= 1 || studio.busy()"
                   (click)="studio.deletePage(page.index)"
                   title="Delete page"
                   aria-label="Delete page"
                 >
-                  <vl-icon name="trash" [size]="13" />
+                  <vl-icon name="delete" [size]="14" />
                 </button>
               </div>
             </div>
@@ -104,7 +105,7 @@ import { IconComponent } from '../ui/icon.component';
           [disabled]="studio.busy()"
           (click)="studio.insertBlankPage()"
         >
-          <vl-icon name="plus" [size]="14" />
+          <vl-icon name="add" [size]="16" />
           <span>Blank page</span>
         </button>
         <button
@@ -113,7 +114,7 @@ import { IconComponent } from '../ui/icon.component';
           [disabled]="studio.busy()"
           (click)="mergeRequested.emit()"
         >
-          <vl-icon name="merge" [size]="14" />
+          <vl-icon name="library_add" [size]="16" />
           <span>Merge PDF</span>
         </button>
       </div>

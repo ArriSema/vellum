@@ -1,35 +1,27 @@
 import { ChangeDetectionStrategy, Component, inject } from '@angular/core';
+import { IconComponent } from './icon/icon.component';
 import { ToastService } from './toast.service';
 
 @Component({
   selector: 'vl-toast-host',
   standalone: true,
+  imports: [IconComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <div
-      class="pointer-events-none fixed bottom-5 left-1/2 z-50 flex -translate-x-1/2 flex-col items-center gap-2"
-      role="status"
+      class="pointer-events-none fixed bottom-4 right-4 z-50 flex w-80 max-w-[calc(100vw-2rem)] flex-col gap-2"
       aria-live="polite"
+      aria-relevant="additions"
     >
       @for (toast of toasts.items(); track toast.id) {
         <div
-          class="pointer-events-auto flex items-center gap-2.5 rounded-full border px-4 py-2 text-sm font-medium shadow-lg backdrop-blur"
-          [class]="
-            toast.tone === 'danger'
-              ? 'border-danger/30 bg-danger-soft text-danger'
-              : toast.tone === 'success'
-                ? 'border-ok/30 bg-ok-soft text-ok'
-                : 'border-line bg-surface text-ink'
-          "
+          class="pointer-events-auto flex items-start gap-3 rounded-lg border px-4 py-3 text-sm shadow-lg"
+          [class]="toast.tone === 'danger' ? 'border-danger/30 bg-surface text-danger' : 'border-line bg-ink text-surface'"
+          role="status"
         >
-          <span>{{ toast.message }}</span>
-          <button
-            type="button"
-            class="ml-1 rounded-full p-0.5 opacity-60 transition-opacity hover:opacity-100"
-            (click)="toasts.dismiss(toast.id)"
-            aria-label="Dismiss notification"
-          >
-            ✕
+          <span class="min-w-0 flex-1 break-words">{{ toast.message }}</span>
+          <button type="button" class="opacity-70 hover:opacity-100" (click)="toasts.dismiss(toast.id)" aria-label="Dismiss">
+            <vl-icon name="close" [size]="20" />
           </button>
         </div>
       }
