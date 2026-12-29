@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en-GB">
+  <head>
+    <meta charset="utf-8" />
+    <title>Vellum — True PDF Redaction &amp; Editing</title>
+    <meta
+      name="description"
+      content="Client-side PDF editor and true redaction studio powered by MuPDF WebAssembly. Permanently strip text, images, and metadata right in your browser."
+    />
+    <base href="/" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#F4F2EE" />
+    <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400..800&family=Public+Sans:ital,wght@0,400..700;1,400..700&family=Roboto:ital,wght@0,400..700;1,400..700&display=swap"
+    />
+    <script>
+      try {
+        var root = document.documentElement;
+        var t = localStorage.getItem('vellum.theme');
+        if (t === 'dark' || (t !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches)) {
+          root.classList.add('dark');
+        }
+        var c = localStorage.getItem('vellum.contrast');
+        if (c === 'high' || (c !== 'standard' && matchMedia('(prefers-contrast: more)').matches)) {
+          root.classList.add('contrast');
+        }
+      } catch (e) {}
+    </script>
+  </head>
+  <body class="bg-canvas text-ink antialiased selection:bg-accent/20 selection:text-ink">
+    <vl-root></vl-root>
+  </body>
+</html>

@@ -1,0 +1,242 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/*
+ * Vellum design tokens — matching Lattice's warm paper canvas, crisp white floating
+ * panel, Lattice blue accent, soft wide shadows, and round quiet controls.
+ */
+:root {
+  --vl-canvas: 244 242 238;
+  --vl-surface: 255 255 255;
+  --vl-ink: 27 34 48;
+  --vl-ink-soft: 74 80 94;
+  --vl-ink-faint: 98 102 112;
+  --vl-line: 230 227 221;
+  --vl-accent: 43 95 168;
+  --vl-accent-soft: 232 239 249;
+  --vl-on-accent: 255 255 255;
+  --vl-danger: 179 38 30;
+  --vl-danger-soft: 252 236 235;
+  --vl-warn: 161 98 7;
+  --vl-warn-soft: 254 247 224;
+  --vl-ok: 21 128 61;
+  --vl-ok-soft: 232 248 238;
+  --vl-count: 225 29 72;
+  --vl-shadow-1: 0 1px 2px rgb(40 32 20 / 0.05), 0 2px 8px rgb(40 32 20 / 0.04);
+  --vl-shadow-lift: 0 2px 4px rgb(40 32 20 / 0.05), 0 10px 24px rgb(40 32 20 / 0.08);
+  --vl-shadow-menu: 0 4px 8px rgb(40 32 20 / 0.06), 0 18px 40px rgb(40 32 20 / 0.12);
+  --vl-shadow-8: 0 6px 12px rgb(40 32 20 / 0.08), 0 24px 56px rgb(40 32 20 / 0.16);
+  --vl-shadow-panel: 0 1px 2px rgb(40 32 20 / 0.04), 0 8px 28px rgb(40 32 20 / 0.06);
+  --vl-scrollbar: 214 210 202;
+  color-scheme: light;
+}
+
+:root.dark {
+  --vl-canvas: 14 15 18;
+  --vl-surface: 24 26 31;
+  --vl-ink: 232 233 237;
+  --vl-ink-soft: 186 189 197;
+  --vl-ink-faint: 150 154 164;
+  --vl-line: 42 45 53;
+  --vl-accent: 122 167 240;
+  --vl-accent-soft: 25 40 68;
+  --vl-on-accent: 11 15 25;
+  --vl-danger: 242 128 122;
+  --vl-danger-soft: 60 24 24;
+  --vl-warn: 250 204 21;
+  --vl-warn-soft: 56 44 16;
+  --vl-ok: 74 222 128;
+  --vl-ok-soft: 20 48 32;
+  --vl-count: 225 29 72;
+  --vl-shadow-1: 0 1px 2px rgb(0 0 0 / 0.3), 0 2px 8px rgb(0 0 0 / 0.2);
+  --vl-shadow-lift: 0 2px 4px rgb(0 0 0 / 0.35), 0 10px 24px rgb(0 0 0 / 0.35);
+  --vl-shadow-menu: 0 4px 8px rgb(0 0 0 / 0.4), 0 18px 40px rgb(0 0 0 / 0.45);
+  --vl-shadow-8: 0 6px 12px rgb(0 0 0 / 0.45), 0 24px 56px rgb(0 0 0 / 0.5);
+  --vl-shadow-panel: 0 0 0 1px rgb(255 255 255 / 0.04), 0 8px 28px rgb(0 0 0 / 0.35);
+  --vl-scrollbar: 62 66 76;
+  color-scheme: dark;
+}
+
+:root.contrast {
+  --vl-canvas: 255 255 255;
+  --vl-surface: 255 255 255;
+  --vl-ink: 0 0 0;
+  --vl-ink-soft: 20 24 32;
+  --vl-ink-faint: 52 58 70;
+  --vl-line: 90 98 112;
+  --vl-accent: 0 64 160;
+  --vl-accent-soft: 214 228 252;
+  --vl-on-accent: 255 255 255;
+  --vl-danger: 150 0 0;
+  --vl-danger-soft: 252 225 225;
+}
+
+:root.dark.contrast {
+  --vl-canvas: 0 0 0;
+  --vl-surface: 10 10 12;
+  --vl-ink: 255 255 255;
+  --vl-ink-soft: 236 239 244;
+  --vl-ink-faint: 200 206 216;
+  --vl-line: 150 158 172;
+  --vl-accent: 150 196 255;
+  --vl-accent-soft: 20 40 76;
+  --vl-on-accent: 0 0 0;
+  --vl-danger: 255 150 144;
+  --vl-danger-soft: 70 20 20;
+}
+
+@layer base {
+  html,
+  body {
+    height: 100%;
+    overflow: hidden;
+  }
+
+  body {
+    @apply font-sans text-[0.9375rem] leading-6;
+  }
+
+  h1,
+  h2,
+  h3,
+  .text-title {
+    @apply font-display;
+  }
+
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: rgb(var(--vl-scrollbar));
+    border-radius: 999px;
+  }
+
+  :focus-visible {
+    @apply outline outline-2 outline-offset-2 outline-accent;
+  }
+
+  :root.contrast :focus-visible {
+    @apply outline-[3px];
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+}
+
+@layer components {
+  .vl-btn {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-full px-3 py-1.5 text-sm font-medium text-ink-soft transition-colors hover:bg-ink/[0.06] hover:text-ink disabled:pointer-events-none disabled:opacity-45;
+  }
+
+  .vl-btn-primary {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-full bg-accent px-4 py-1.5 text-sm font-semibold text-on-accent transition-all hover:brightness-95 active:scale-[0.99] disabled:pointer-events-none disabled:opacity-45;
+    box-shadow: var(--vl-shadow-1);
+  }
+
+  .vl-btn-secondary {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-full border border-line bg-surface px-3.5 py-1.5 text-sm font-semibold text-ink transition-colors hover:bg-ink/[0.04] disabled:pointer-events-none disabled:opacity-45;
+  }
+
+  .vl-btn-danger {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-full bg-danger px-3.5 py-1.5 text-sm font-semibold text-white transition-all hover:brightness-95 disabled:pointer-events-none disabled:opacity-45;
+    box-shadow: var(--vl-shadow-1);
+  }
+
+  .vl-round-btn {
+    @apply inline-flex h-8 min-w-8 flex-none items-center justify-center gap-1 rounded-full bg-surface px-2.5 text-sm font-medium text-ink-soft transition-colors hover:text-ink disabled:pointer-events-none disabled:opacity-45;
+    box-shadow: var(--vl-shadow-1);
+  }
+
+  .vl-icon-btn {
+    @apply inline-flex h-8 w-8 flex-none items-center justify-center rounded-full text-ink-soft transition-colors hover:bg-ink/[0.07] hover:text-ink disabled:pointer-events-none disabled:opacity-40;
+  }
+
+  .vl-input {
+    @apply w-full rounded-xl border border-line bg-canvas px-3 py-2 text-sm text-ink transition-colors placeholder:text-ink-faint focus:border-accent focus:bg-surface focus:outline-none focus:ring-2 focus:ring-accent/25 disabled:opacity-60;
+  }
+
+  .vl-card {
+    @apply rounded-2xl border border-line/60 bg-surface;
+    box-shadow: var(--vl-shadow-1);
+  }
+
+  .vl-panel {
+    @apply overflow-hidden rounded-3xl bg-surface;
+    box-shadow: var(--vl-shadow-panel);
+  }
+
+  .vl-bento {
+    @apply flex min-h-0 min-w-0 flex-col gap-2.5 overflow-hidden rounded-3xl bg-ink/[0.04] p-3;
+  }
+
+  .vl-tile {
+    @apply rounded-2xl bg-surface;
+    box-shadow: var(--vl-shadow-1);
+  }
+
+  .vl-pill {
+    @apply inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-medium;
+  }
+
+  .vl-eyebrow {
+    @apply text-[0.6875rem] font-bold uppercase tracking-wider text-ink-faint;
+  }
+
+  /* Minimalistic segmented ribbon pill */
+  .vl-ribbon {
+    @apply inline-flex items-center gap-0.5 rounded-full bg-ink/[0.05] p-1;
+  }
+
+  .vl-ribbon-item {
+    @apply inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-sm font-medium text-ink-soft transition-all hover:text-ink;
+  }
+
+  .vl-ribbon-item--active {
+    @apply bg-surface font-semibold text-accent;
+    box-shadow: var(--vl-shadow-1);
+  }
+
+  .vl-ribbon-item--danger-active {
+    @apply bg-surface font-semibold text-danger;
+    box-shadow: var(--vl-shadow-1);
+  }
+
+  .vl-count {
+    @apply inline-flex min-w-5 items-center justify-center rounded-full px-1.5 text-[0.6875rem] font-bold leading-5 text-white;
+    background: rgb(var(--vl-count));
+  }
+}
+
+/* Subtle diagonal hatch for staged blackout/erase redaction overlays */
+.vl-hatch-blackout {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgb(15 23 42 / 0.86),
+    rgb(15 23 42 / 0.86) 6px,
+    rgb(30 41 59 / 0.78) 6px,
+    rgb(30 41 59 / 0.78) 12px
+  );
+}
+
+.vl-hatch-erase {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgb(255 255 255 / 0.92),
+    rgb(255 255 255 / 0.92) 6px,
+    rgb(226 232 240 / 0.88) 6px,
+    rgb(226 232 240 / 0.88) 12px
+  );
+}
