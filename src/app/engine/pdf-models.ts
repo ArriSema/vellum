@@ -21,6 +21,31 @@ export interface PageTextLine {
   fontSize: number;
   fontName: string;
   colorHex: string;
+  /** Where its first letter stands, the direction it runs in (degrees clockwise) and how far. */
+  origin: [number, number];
+  angle: number;
+  length: number;
+}
+
+/** A link on a page: to an address, or to a place in the document. */
+export interface PageLink {
+  rect: PdfRect;
+  href: string | null;
+  target: PagePlace | null;
+}
+
+export interface PagePlace {
+  pageIndex: number;
+  /** Points down from the top of the page. */
+  y: number;
+  /** What to bring into view there, if it is not already. */
+  reveal?: PdfRect;
+}
+
+export interface OutlineEntry {
+  title: string;
+  target: PagePlace | null;
+  children: OutlineEntry[];
 }
 
 export interface PageImageBlock {
@@ -32,6 +57,7 @@ export interface PageStructure {
   pageIndex: number;
   lines: PageTextLine[];
   images: PageImageBlock[];
+  links: PageLink[];
 }
 
 export interface RedactionMark {
@@ -116,6 +142,7 @@ export interface DocumentSummary {
   pageCount: number;
   pages: PageInfo[];
   metadata: PdfMetadata;
+  outline: OutlineEntry[];
   byteLength: number;
 }
 
@@ -222,4 +249,17 @@ function clamp01(v: number): number {
 
 function toHex(n: number): string {
   return n.toString(16).padStart(2, '0').toUpperCase();
+}
+
+/** Text being written, on the page it was started on. */
+export interface TextDraft {
+  pageIndex: number;
+  editingId?: string;
+  kind: 'add' | 'replace';
+  originalRect?: PdfRect;
+  rect: PdfRect;
+  text: string;
+  font: PdfFontFamily;
+  fontSize: number;
+  colorHex: string;
 }

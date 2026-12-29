@@ -5,6 +5,9 @@ import {
   PageImageBlock,
   PageInfo,
   PageStructure,
+  OutlineEntry,
+  PageLink,
+  PagePlace,
   PageTextLine,
   PdfMetadata,
   PdfRect,
@@ -45,14 +48,23 @@ export class MuPdfCore {
 
   constructor(private readonly mupdf: MuPdfModule) {}
 
-  loadBytes(bytes: Uint8Array): DocumentSummary {
-    const copy = new Uint8Array(bytes);
-    const raw = this.mupdf.Document.openDocument(copy, 'application/pdf');
+  /**
+   * Opens a PDF. One that needs a password is unlocked with it and kept unlocked from then on (`getBytes` gives the
+   * unlocked file), as every later change saves and reopens it.
+   */
+  loadBytes(bytes: Uint8Array, password?: string): DocumentSummary {
+    let copy: Uint8Array = new Uint8Array(bytes);
+    let raw = this.mupdf.Document.openDocument(copy, 'application/pdf');
+    if (raw.needsPassword()) {
+      if (password === undefined) throw new PasswordError('This PDF needs a password to open.');
+      if (raw.authenticatePassword(password) === 0) throw new PasswordError('That password does not open this PDF.');
+      copy = new Uint8Array(raw.asPDF()!.saveToBuffer('encrypt=none').asUint8Array());
+      raw = this.mupdf.Document.openDocument(copy, 'application/pdf');
+    }
     const pdf = raw.asPDF();
     if (!pdf) {
       throw new Error('The selected file could not be opened as a PDF document.');
     }
-    assertReadable(raw);
     const previous = { doc: this.doc, bytes: this.currentBytes };
     this.doc = pdf;
     this.currentBytes = copy;
@@ -263,6 +275,7 @@ export class MuPdfCore {
       pageCount,
       pages,
       metadata: this.inspectMetadata(),
+      outline: this.readOutline(),
       byteLength: this.currentBytes.byteLength
     };
   }
@@ -274,6 +287,47 @@ export class MuPdfCore {
     const pixmap = page.toPixmap(matrix, this.mupdf.ColorSpace.DeviceRGB, false, true);
     const png = new Uint8Array(pixmap.asPNG());
     return { png, width: pixmap.getWidth(), height: pixmap.getHeight() };
+  }
+
+  private readOutline(): OutlineEntry[] {
+    const doc = this.requireDoc();
+    const read = (items: NonNullable<ReturnType<typeof doc.loadOutline>>, depth: number): OutlineEntry[] =>
+      depth > 12
+        ? []
+        : items.map((item) => ({
+            title: item.title?.trim() || 'Untitled',
+            target: item.uri ? this.placeOf(item.uri) : null,
+            children: item.down ? read(item.down, depth + 1) : []
+          }));
+    try {
+      return read(doc.loadOutline() ?? [], 0);
+    } catch {
+      return [];
+    }
+  }
+
+  /** The place in this document a link leads to, or null if it leads elsewhere or nowhere. */
+  private placeOf(link: string | MuPdfNamespace.Link): PagePlace | null {
+    const doc = this.requireDoc();
+    try {
+      const { page, y } = doc.resolveLinkDestination(link);
+      return page >= 0 && page < doc.countPages() ? { pageIndex: page, y: Number.isFinite(y) ? Math.max(0, y) : 0 } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private readLinks(page: MuPdfNamespace.PDFPage): PageLink[] {
+    return page.getLinks().flatMap((link): PageLink[] => {
+      const rect = normalizeRect(link.getBounds() as PdfRect);
+      if (link.isExternal()) {
+        // Only addresses a reader would expect to follow: never a script, or a file on this computer.
+        const uri = link.getURI();
+        return /^(https?|mailto|tel):/i.test(uri) ? [{ rect, href: uri, target: null }] : [];
+      }
+      const target = this.placeOf(link);
+      return target ? [{ rect, href: null, target }] : [];
+    });
   }
 
   getPageStructure(pageIndex: number): PageStructure {
@@ -289,9 +343,11 @@ export class MuPdfCore {
         rect: line.rect,
         fontSize: line.fontSize,
         fontName: line.fontName,
-        colorHex: line.colorHex
+        colorHex: line.colorHex,
+        ...runOf(line)
       })),
-      images
+      images,
+      links: this.readLinks(page)
     };
   }
 
@@ -305,7 +361,12 @@ export class MuPdfCore {
    * Full-document Search (plain text or regex) returning exact bounding rectangles
    * reconstructed from MuPDF StructuredText character quads.
    */
-  searchDocument(query: string, options: { regex: boolean; caseSensitive: boolean }): SearchMatch[] {
+  searchDocument(
+    query: string,
+    options: { regex: boolean; caseSensitive: boolean },
+    fromPage = 0,
+    toPage = Infinity
+  ): SearchMatch[] {
     const trimmed = query.trim();
     if (!trimmed) return [];
     const doc = this.requireDoc();
@@ -322,10 +383,10 @@ export class MuPdfCore {
     }
     const mayWrap = !options.regex && /\s/.test(trimmed);
 
-    const pageCount = doc.countPages();
-    let matchCounter = 0;
+    const end = Math.min(toPage, doc.countPages());
 
-    for (let pageIndex = 0; pageIndex < pageCount; pageIndex++) {
+    for (let pageIndex = fromPage; pageIndex < end; pageIndex++) {
+      let matchCounter = 0;
       const page = doc.loadPage(pageIndex);
       const { lines } = this.walkPageStructure(page, pageIndex);
       const texts = lines.map((line) => normaliseText(line.text));
@@ -963,6 +1024,23 @@ export class MuPdfCore {
 }
 
 const BASE_FONTS: Record<TextEditItem['font'], string> = { Helv: 'Helvetica', TiRo: 'Times-Roman', Cour: 'Courier' };
+
+/** The file needs a password, or the one given was wrong. The app asks for one. */
+export class PasswordError extends Error {
+  readonly code = 'password';
+}
+
+function runOf(line: LineEntry): Pick<PageTextLine, 'origin' | 'angle' | 'length'> {
+  const first = line.chars[0];
+  const last = line.chars[line.chars.length - 1];
+  const dx = last.origin[0] - first.origin[0];
+  const dy = last.origin[1] - first.origin[1];
+  const angle = Math.hypot(dx, dy) < 0.5 ? 0 : Math.round((Math.atan2(dy, dx) * 180) / Math.PI);
+  const width = line.rect[2] - line.rect[0];
+  const height = line.rect[3] - line.rect[1];
+  const length = angle % 180 === 0 ? width : angle % 90 === 0 ? height : Math.hypot(dx, dy) + line.fontSize * 0.5;
+  return { origin: first.origin, angle, length };
+}
 
 function assertReadable(doc: MuPdfNamespace.Document): void {
   if (doc.needsPassword()) {

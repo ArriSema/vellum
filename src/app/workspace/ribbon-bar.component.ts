@@ -15,11 +15,11 @@ interface RibbonTool {
 }
 
 const RIBBON_TOOLS: RibbonTool[] = [
-  { id: 'select', label: 'Select', icon: 'arrow_selector_tool', hint: 'Browse and select staged marks' },
+  { id: 'select', label: 'Read', icon: 'menu_book', hint: 'Read, select and copy text, and follow links' },
   { id: 'blackout', label: 'Blackout', icon: 'ink_marker', hint: 'Remove what is underneath and leave a solid box', dangerTone: true },
   { id: 'erase', label: 'Erase', icon: 'ink_eraser', hint: 'Remove what is underneath and leave no box', dangerTone: true },
   { id: 'text', label: 'Edit text', icon: 'text_fields', hint: 'Click text to replace it, or an empty spot to add some' },
-  { id: 'search', label: 'Search', icon: 'search', hint: 'Find text or personal details and mark them all' },
+  { id: 'search', label: 'Search', icon: 'person_search', hint: 'Find text or personal details and mark them all' },
   { id: 'pages', label: 'Pages', icon: 'grid_view', hint: 'Reorder, rotate, merge or delete pages' },
   { id: 'metadata', label: 'Metadata', icon: 'policy', hint: 'See and scrub the file\'s hidden data' }
 ];
@@ -93,7 +93,12 @@ const THEME_LABELS = { system: 'Theme: as the device', light: 'Theme: light', da
                 [attr.aria-pressed]="studio.activeTool() === tool.id"
               >
                 <vl-icon [name]="tool.icon" [size]="16" />
-                <span class="hidden sm:inline">{{ tool.label }}</span>
+                <!-- With Apply beside it the row is full: only the tool in use keeps its name on a narrower screen. -->
+                <span
+                  class="hidden"
+                  [class]="studio.pendingCount() > 0 && studio.activeTool() !== tool.id ? 'min-[1400px]:inline' : 'sm:inline'"
+                  >{{ tool.label }}</span
+                >
                 @if (tool.id === 'metadata' && studio.metadataIssueCount() > 0) {
                   <span
                     class="ml-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-warn-soft px-1 text-[0.6875rem] font-bold text-warn"
@@ -132,6 +137,21 @@ const THEME_LABELS = { system: 'Theme: as the device', light: 'Theme: light', da
               </button>
             </div>
 
+            <button type="button" id="btn-find" class="vl-round-btn h-8 w-8 px-0" (click)="studio.openFind()" title="Find (Ctrl+F)" aria-label="Find">
+              <vl-icon name="search" [size]="16" />
+            </button>
+            <button
+              type="button"
+              id="btn-print"
+              class="vl-round-btn hidden h-8 w-8 px-0 sm:inline-flex"
+              [disabled]="studio.busy()"
+              (click)="studio.printPdf()"
+              title="Print (Ctrl+P)"
+              aria-label="Print"
+            >
+              <vl-icon name="print" [size]="16" />
+            </button>
+
             @if (studio.pendingCount() > 0) {
               <button
                 type="button"
@@ -156,7 +176,7 @@ const THEME_LABELS = { system: 'Theme: as the device', light: 'Theme: light', da
               title="Apply anything staged, check it, and download"
             >
               <vl-icon name="download" [size]="16" />
-              <span class="sr-only sm:not-sr-only">Export PDF</span>
+              <span class="sr-only whitespace-nowrap sm:not-sr-only">Export PDF</span>
             </button>
           }
 

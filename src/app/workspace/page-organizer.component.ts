@@ -1,11 +1,12 @@
 import { ChangeDetectionStrategy, Component, inject, output } from '@angular/core';
 import { PdfStudioService } from '../engine/pdf-worker.service';
+import { PageImageComponent } from '../reader/page-image.component';
 import { IconComponent } from '../ui/icon/icon.component';
 
 @Component({
   selector: 'vl-page-organizer',
   standalone: true,
-  imports: [IconComponent],
+  imports: [IconComponent, PageImageComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <div class="flex h-full flex-col overflow-hidden">
@@ -39,7 +40,7 @@ import { IconComponent } from '../ui/icon/icon.component';
           <button
             type="button"
             class="vl-btn-primary text-xs"
-            (click)="studio.setTool('blackout')"
+            (click)="studio.setTool('select')"
           >
             <span>Back to the page</span>
           </button>
@@ -60,18 +61,7 @@ import { IconComponent } from '../ui/icon/icon.component';
                 (click)="openPage(page.index)"
                 title="Open page in editor"
               >
-                @if (studio.thumbnails()[page.index]; as thumb) {
-                  <img
-                    [src]="thumb"
-                    [alt]="'Page ' + (page.index + 1)"
-                    class="block aspect-[3/4] w-full object-contain"
-                    draggable="false"
-                  />
-                } @else {
-                  <div class="flex aspect-[3/4] w-full items-center justify-center bg-canvas text-sm text-ink-faint">
-                    Page {{ page.index + 1 }}
-                  </div>
-                }
+                <vl-page-image class="aspect-[3/4] w-full" [pageIndex]="page.index" [scale]="480 / page.width" />
               </button>
 
               <div class="mb-2 flex items-center justify-between">
@@ -174,7 +164,7 @@ export class PageOrganizerComponent {
   }
 
   protected openPage(index: number): void {
-    void this.studio.selectPage(index);
+    this.studio.selectPage(index);
     this.studio.setTool('select');
   }
 }

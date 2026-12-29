@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, ElementRef, HostListener, inject, signal, viewChild } from '@angular/core';
+import { ChangeDetectionStrategy, Component, ElementRef, HostListener, computed, effect, inject, signal, viewChild } from '@angular/core';
 import { PdfStudioService } from './engine/pdf-worker.service';
 import { IconComponent } from './ui/icon/icon.component';
 import { LogoComponent } from './ui/logo.component';
@@ -67,10 +67,10 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
               <vl-logo variant="mark" [size]="56" class="mb-5" />
 
               <h1 class="font-display text-title text-ink">
-                PDF redaction and editing
+                Read, edit and redact PDFs
               </h1>
               <p class="mt-3 max-w-xl text-base leading-relaxed text-ink-soft">
-                Remove sensitive text, image pixels and hidden metadata from a PDF for good, and edit what is left.
+                Open a PDF to read, search, copy from and print it, edit it, and remove what should not be shared for good.
                 It all happens in your browser: your documents never leave this device.
               </p>
 
@@ -174,8 +174,8 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
               }
             </div>
 
-            <!-- Contextual inspector: at the right, or below the page on a phone (only when not in full-bleed Page Organizer) -->
-            @if (studio.activeTool() !== 'pages') {
+            <!-- Contextual inspector: at the right, or below the page on a phone (not while only reading) -->
+            @if (inspecting()) {
               <aside
                 class="flex h-2/5 w-full flex-none flex-col border-t border-line/70 bg-surface md:h-auto md:w-80 md:border-l md:border-t-0"
                 aria-label="Tool inspector"
@@ -231,6 +231,36 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
         </footer>
       </dialog>
 
+      <!-- A PDF that needs a password -->
+      <dialog #passwordDialog class="vl-dialog" aria-labelledby="password-title" (close)="studio.locked.set(null); passwordBox.value = ''">
+        <form (submit)="unlock($event, passwordBox)">
+          <div class="px-6 py-5">
+            <h2 id="password-title" class="text-base font-bold">This PDF needs a password</h2>
+            <p class="mb-3 mt-1 break-words text-sm text-ink-soft">
+              {{ studio.locked()?.file?.name }} is unlocked on this device, and the password is not kept.
+            </p>
+            <input
+              #passwordBox
+              id="pdf-password"
+              type="password"
+              class="vl-input"
+              aria-label="Password"
+              placeholder="Password"
+              autocomplete="off"
+              [attr.aria-invalid]="studio.locked()?.wrong"
+              aria-describedby="password-wrong"
+            />
+            <p id="password-wrong" class="mt-2 min-h-5 text-sm text-danger" role="alert">
+              {{ studio.locked()?.wrong ? 'That password does not open this PDF.' : '' }}
+            </p>
+          </div>
+          <footer class="flex flex-wrap justify-end gap-2 border-t border-line px-6 py-4">
+            <button type="button" class="vl-btn-secondary" (click)="passwordDialog.close()">Cancel</button>
+            <button type="submit" class="vl-btn-primary" [disabled]="studio.busy()">Open</button>
+          </footer>
+        </form>
+      </dialog>
+
       <vl-toast-host />
     </div>
   `
@@ -246,6 +276,34 @@ export class AppComponent {
   private readonly toast = inject(ToastService);
   private afterLeaving: (() => void) | null = null;
   protected readonly draggingFile = signal(false);
+
+  private readonly passwordDialog = viewChild.required<ElementRef<HTMLDialogElement>>('passwordDialog');
+
+  /** Reading needs no panel beside the page, unless something is staged or a check has just been made. */
+  protected readonly inspecting = computed(() => {
+    const tool = this.studio.activeTool();
+    if (tool === 'select') return this.studio.pendingCount() > 0 || this.studio.lastVerification() !== null;
+    return tool !== 'pages';
+  });
+
+  constructor() {
+    effect(() => {
+      const dialog = this.passwordDialog().nativeElement;
+      const locked = this.studio.locked();
+      if (locked && !dialog.open) dialog.showModal();
+      else if (!locked && dialog.open) dialog.close();
+    });
+  }
+
+  protected unlock(event: Event, box: HTMLInputElement): void {
+    event.preventDefault();
+    const file = this.studio.locked()?.file;
+    if (!file) return;
+    const password = box.value;
+    box.value = '';
+    box.focus();
+    void this.studio.openFile(file, password);
+  }
 
   protected triggerOpenFile(): void {
     this.openFileInput()?.nativeElement.click();
@@ -335,8 +393,30 @@ export class AppComponent {
 
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f') {
       event.preventDefault();
-      this.studio.setTool('search');
-      window.setTimeout(() => document.getElementById('search-redact-input')?.focus(), 30);
+      const search = this.studio.activeTool() === 'search';
+      if (!search) this.studio.openFind();
+      window.setTimeout(() => {
+        const box = document.getElementById(search ? 'search-redact-input' : 'find-input') as HTMLInputElement | null;
+        box?.focus();
+        box?.select();
+      }, 30);
+      return;
+    }
+
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'p') {
+      event.preventDefault();
+      this.studio.printPdf();
+      return;
+    }
+
+    if (event.key === 'F3' && this.studio.findOpen()) {
+      event.preventDefault();
+      this.studio.stepFind(event.shiftKey ? -1 : 1);
+      return;
+    }
+
+    if (event.key === 'Escape' && this.studio.findOpen()) {
+      this.studio.closeFind();
       return;
     }
 

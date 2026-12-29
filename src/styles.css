@@ -284,3 +284,36 @@
   background: rgb(2 6 23 / 0.6);
   backdrop-filter: blur(4px);
 }
+
+/* The page's words, unseen over its picture, to select and copy. Set in points and scaled whole. */
+.vl-text-layer {
+  position: absolute;
+  inset: 0 auto auto 0;
+  overflow: clip;
+  transform-origin: 0 0;
+  cursor: auto;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.vl-text-line {
+  position: absolute;
+  z-index: 1;
+  white-space: pre;
+  color: transparent;
+  cursor: text;
+}
+/* Named twice to win over the page's own selection colours. */
+.vl-text-layer .vl-text-line::selection {
+  color: transparent;
+  background: rgb(43 95 168 / 0.3);
+}
+/* See steadySelection() in src/app/reader/text-layer.ts */
+.vl-text-end {
+  position: absolute;
+  inset: 100% 0 0;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.vl-text-layer--selecting .vl-text-end {
+  top: 0;
+}

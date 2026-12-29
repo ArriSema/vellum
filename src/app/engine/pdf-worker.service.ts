@@ -4,7 +4,7 @@ import {
   DEFAULT_SANITIZE_OPTIONS,
   DocumentSummary,
   PageInfo,
-  PageStructure,
+  PagePlace,
   PdfFontFamily,
   PdfMetadata,
   PdfRect,
@@ -12,6 +12,7 @@ import {
   RedactionMode,
   SanitizeOptions,
   SearchMatch,
+  TextDraft,
   TextEditItem,
   ToolMode,
   VerificationReport
@@ -29,6 +30,7 @@ interface HistorySnapshot {
 type EngineResult = { summary: DocumentSummary; bytes: Uint8Array };
 
 const MAX_HISTORY = 25;
+const SEARCH_PAGES = 16;
 
 @Injectable({ providedIn: 'root' })
 export class PdfStudioService {
@@ -43,7 +45,7 @@ export class PdfStudioService {
   private readonly keptBytes = signal<Uint8Array | null>(null);
   /** Whether a redaction has been applied to this document (it names the exported file). */
   private readonly redacted = signal(false);
-  private renderGeneration = 0;
+  private searchRun = 0;
 
   // Core document signals
   readonly engineReady = signal(false);
@@ -53,7 +55,9 @@ export class PdfStudioService {
   readonly summary = signal<DocumentSummary | null>(null);
   readonly activePageIndex = signal(0);
   readonly zoom = signal(1.2);
-  readonly activeTool = signal<ToolMode>('blackout');
+  /** How the zoom follows the window: up to the usual size, the page's width, the whole page, or not at all. */
+  readonly fit = signal<'auto' | 'width' | 'page' | null>('auto');
+  readonly activeTool = signal<ToolMode>('select');
   readonly sidebarOpen = signal(typeof window === 'undefined' || window.innerWidth >= 768);
 
   // Staged redactions & defaults
@@ -65,6 +69,7 @@ export class PdfStudioService {
   // Staged text edits & defaults
   readonly textEdits = signal<TextEditItem[]>([]);
   readonly selectedTextEditId = signal<string | null>(null);
+  readonly textDraft = signal<TextDraft | null>(null);
   readonly activeTextFont = signal<PdfFontFamily>('Helv');
   readonly activeTextSize = signal(12);
   readonly activeTextColor = signal('#1B2230');
@@ -75,6 +80,10 @@ export class PdfStudioService {
   readonly searchCaseSensitive = signal(false);
   readonly searchMatches = signal<SearchMatch[]>([]);
   readonly searchBusy = signal(false);
+  /** The reader's find bar, and the match it stands on. */
+  readonly findOpen = signal(false);
+  readonly findIndex = signal(0);
+  readonly currentMatch = computed<SearchMatch | null>(() => (this.findOpen() ? (this.searchMatches()[this.findIndex()] ?? null) : null));
 
   // Metadata & sanitization state
   readonly sanitizeOptions = signal<SanitizeOptions>({ ...DEFAULT_SANITIZE_OPTIONS });
@@ -82,11 +91,14 @@ export class PdfStudioService {
   readonly scrubOnApply = signal(true);
   readonly lastVerification = signal<VerificationReport | null>(null);
 
-  // Rendered images & extracted structure
-  readonly activePageImageUrl = signal<string | null>(null);
-  readonly activePageRenderSize = signal<{ width: number; height: number } | null>(null);
-  readonly activePageStructure = signal<PageStructure | null>(null);
-  readonly thumbnails = signal<Record<number, string>>({});
+  /** Counts versions of the document: what was drawn from an earlier one is out of date. */
+  readonly version = signal(0);
+  /** Counts changes to which pages there are and how they lie, after which a place on a page means something else. */
+  readonly layoutVersion = signal(0);
+  /** Where the reader was last asked to go; a new object each time. */
+  readonly destination = signal<PagePlace | null>(null);
+  /** A PDF waiting for its password. */
+  readonly locked = signal<{ file: File; wrong: boolean } | null>(null);
 
   // History
   private readonly undoStack = signal<HistorySnapshot[]>([]);
@@ -102,15 +114,7 @@ export class PdfStudioService {
   /** Work that closing the document would lose. */
   readonly unsaved = computed(() => this.pendingCount() > 0 || this.currentBytes() !== this.keptBytes());
 
-  readonly activePageRedactions = computed(() =>
-    this.redactions().filter((r) => r.pageIndex === this.activePageIndex())
-  );
-  readonly activePageTextEdits = computed(() =>
-    this.textEdits().filter((e) => e.pageIndex === this.activePageIndex())
-  );
-  readonly activePageSearchMatches = computed(() =>
-    this.searchMatches().filter((m) => m.pageIndex === this.activePageIndex())
-  );
+  readonly outline = computed(() => this.summary()?.outline ?? []);
 
   readonly metadataIssueCount = computed(() => {
     const m = this.metadata();
@@ -133,13 +137,13 @@ export class PdfStudioService {
   private initWorker(): void {
     if (typeof Worker === 'undefined') return;
     this.worker = new Worker(new URL('./pdf.worker', import.meta.url), { type: 'module' });
-    this.worker.onmessage = (event: MessageEvent<{ id: number; ok: boolean; result?: unknown; error?: string }>) => {
-      const { id, ok, result, error } = event.data;
+    this.worker.onmessage = (event: MessageEvent<{ id: number; ok: boolean; result?: unknown; error?: string; code?: string }>) => {
+      const { id, ok, result, error, code } = event.data;
       const entry = this.pending.get(id);
       if (!entry) return;
       this.pending.delete(id);
       if (ok) entry.resolve(result);
-      else entry.reject(new Error(error || 'PDF engine error'));
+      else entry.reject(Object.assign(new Error(error || 'PDF engine error'), { code }));
     };
     this.worker.onerror = (err) => {
       console.error('MuPDF worker error:', err);
@@ -153,7 +157,7 @@ export class PdfStudioService {
       });
   }
 
-  private callWorker<T>(command: unknown): Promise<T> {
+  callWorker<T>(command: unknown): Promise<T> {
     if (!this.worker) return Promise.reject(new Error('Web Worker is unavailable in this environment.'));
     const id = this.reqId++;
     return new Promise<T>((resolve, reject) => {
@@ -162,13 +166,21 @@ export class PdfStudioService {
     });
   }
 
-  async openFile(file: File): Promise<void> {
+  async openFile(file: File, password?: string): Promise<void> {
     await this.attempt('Opening PDF…', async () => {
       const bytes = new Uint8Array(await file.arrayBuffer());
-      const summary = await this.callWorker<DocumentSummary>({ type: 'loadBytes', bytes });
-      this.resetSessionState(file.name, bytes, summary);
-      await this.refreshActivePageAndThumbnails();
-      this.toast.show(`Opened ${file.name} (${summary.pageCount} ${summary.pageCount === 1 ? 'page' : 'pages'})`, 'success');
+      try {
+        const res = await this.callWorker<EngineResult>({ type: 'loadBytes', bytes, password });
+        this.locked.set(null);
+        this.resetSessionState(file.name, res.bytes, res.summary);
+      } catch (err) {
+        if ((err as { code?: string }).code !== 'password') throw err;
+        this.locked.set({ file, wrong: password !== undefined });
+        return;
+      }
+      if (password !== undefined) {
+        this.toast.show('Unlocked. A copy you export will open without the password.', 'info', 6000);
+      }
     });
   }
 
@@ -178,18 +190,18 @@ export class PdfStudioService {
         type: 'loadSample'
       });
       this.resetSessionState(res.filename, new Uint8Array(res.bytes), res.summary);
-      await this.refreshActivePageAndThumbnails();
-      this.toast.show('Opened the sample. Try Blackout, Erase or Search.', 'success');
+      this.toast.show('Opened the sample. Read it, or try Redact and Edit text.', 'success');
     });
   }
 
   closeDocument(): void {
-    this.renderGeneration++;
-    this.clearImageUrls();
+    this.searchRun++;
+    this.findOpen.set(false);
+    this.version.update((v) => v + 1);
+    this.layoutVersion.update((v) => v + 1);
     this.currentBytes.set(null);
     this.keptBytes.set(null);
     this.redacted.set(false);
-    this.activePageStructure.set(null);
     this.searchQuery.set('');
     this.filename.set(null);
     this.summary.set(null);
@@ -203,24 +215,56 @@ export class PdfStudioService {
   }
 
   setTool(tool: ToolMode): void {
+    // Search shows the same matches in its own panel.
+    if (tool === 'search') this.findOpen.set(false);
+    else if (tool === 'pages' && this.findOpen()) this.closeFind();
     this.activeTool.set(tool);
   }
 
-  async selectPage(index: number): Promise<void> {
+  /** Goes to a page, or a place on it (in points from its top). */
+  selectPage(index: number, y = 0, reveal?: PdfRect): void {
     const count = this.summary()?.pageCount ?? 0;
     if (index < 0 || index >= count) return;
-    if (index === this.activePageIndex() && this.activePageImageUrl()) return;
     this.activePageIndex.set(index);
-    this.selectedRedactionId.set(null);
-    this.selectedTextEditId.set(null);
-    await this.renderActivePage();
+    this.destination.set({ pageIndex: index, y, reveal });
   }
 
-  async setZoom(nextZoom: number): Promise<void> {
-    const clamped = Math.round(Math.max(0.5, Math.min(2.6, nextZoom)) * 100) / 100;
-    if (clamped === this.zoom()) return;
-    this.zoom.set(clamped);
-    await this.renderActivePage();
+  /** Zooms to a size of the reader's choosing, which then stays whatever the window does. */
+  setZoom(nextZoom: number): void {
+    this.fit.set(null);
+    this.applyZoom(nextZoom);
+  }
+
+  applyZoom(zoom: number): void {
+    this.zoom.set(Math.round(Math.max(0.25, Math.min(4, zoom)) * 100) / 100);
+  }
+
+  // --- Find, as a reader does ---
+
+  openFind(): void {
+    if (this.activeTool() === 'pages') this.setTool('select');
+    this.findOpen.set(true);
+  }
+
+  closeFind(): void {
+    this.findOpen.set(false);
+    this.searchRun++;
+    this.searchBusy.set(false);
+    this.searchMatches.set([]);
+  }
+
+  /** Steps to the next or previous match, round past the end. */
+  stepFind(step: 1 | -1): void {
+    const matches = this.searchMatches();
+    if (matches.length === 0) return;
+    this.showMatch((this.findIndex() + step + matches.length) % matches.length);
+  }
+
+  showMatch(index: number): void {
+    const match = this.searchMatches()[index];
+    if (!match) return;
+    this.findIndex.set(index);
+    this.selectPage(match.pageIndex, match.rect[1], match.rect);
   }
 
   // --- Staged Redactions (Blackout & Erase) ---
@@ -297,27 +341,43 @@ export class PdfStudioService {
     this.searchRegex.set(isRegex);
     this.searchCaseSensitive.set(isCase);
 
+    // A later search, or closing the document, takes over from this one.
+    const run = ++this.searchRun;
+    this.findIndex.set(0);
     if (!q.trim()) {
       this.searchMatches.set([]);
+      this.searchBusy.set(false);
       return;
     }
 
     this.searchBusy.set(true);
     try {
-      const matches = await this.callWorker<SearchMatch[]>({
-        type: 'search',
-        query: q,
-        regex: isRegex,
-        caseSensitive: isCase
-      });
+      // A few pages at a time, so that pages are still drawn while a long document is searched.
+      const count = this.pages().length;
+      const matches: SearchMatch[] = [];
+      for (let from = 0; from < count; from += SEARCH_PAGES) {
+        const found = await this.callWorker<SearchMatch[]>({
+          type: 'search',
+          query: q,
+          regex: isRegex,
+          caseSensitive: isCase,
+          fromPage: from,
+          toPage: from + SEARCH_PAGES
+        });
+        if (run !== this.searchRun) return;
+        matches.push(...found);
+      }
+      // Shown only once whole: Blackout all must never act on part of them.
       this.searchMatches.set(matches);
       if (matches.length === 0 && !silent) {
         this.toast.show('No matches found in this document.', 'info');
       }
     } catch (err) {
-      this.toast.show((err as Error).message, 'danger');
+      if (run !== this.searchRun) return;
+      this.searchMatches.set([]);
+      if (!silent) this.toast.show((err as Error).message, 'danger');
     } finally {
-      this.searchBusy.set(false);
+      if (run === this.searchRun) this.searchBusy.set(false);
     }
   }
 
@@ -399,7 +459,7 @@ export class PdfStudioService {
     const page = this.pages()[pageIndex];
     if (!page) return;
     await this.change('Rotating page…', async () => {
-      this.accept(await this.callWorker<EngineResult>({ type: 'rotatePage', pageIndex, deltaDegrees }));
+      this.accept(await this.callWorker<EngineResult>({ type: 'rotatePage', pageIndex, deltaDegrees }), true);
       // Staged marks turn with the page, to stay on what they were drawn over.
       const turn = (r: PdfRect) => rotateRect(r, deltaDegrees, page.width, page.height);
       this.redactions.update((list) =>
@@ -416,16 +476,16 @@ export class PdfStudioService {
     order.splice(toIndex, 0, moved);
 
     await this.change('Moving page…', async () => {
-      this.accept(await this.callWorker<EngineResult>({ type: 'reorderPages', newOrder: order }));
+      this.accept(await this.callWorker<EngineResult>({ type: 'reorderPages', newOrder: order }), true);
       this.remapStagedPages((page) => order.indexOf(page));
       // Whichever page was open stays open.
-      this.activePageIndex.update((page) => order.indexOf(page));
+      this.selectPage(order.indexOf(this.activePageIndex()));
     });
   }
 
   async duplicatePage(pageIndex: number): Promise<void> {
     await this.change('Duplicating page…', async () => {
-      this.accept(await this.callWorker<EngineResult>({ type: 'duplicatePage', pageIndex }));
+      this.accept(await this.callWorker<EngineResult>({ type: 'duplicatePage', pageIndex }), true);
       this.remapStagedPages((page) => (page > pageIndex ? page + 1 : page));
       // The copy holds the same content, so it gets the same marks.
       const copy = <T extends { id: string; pageIndex: number }>(list: T[]): T[] => [
@@ -434,7 +494,7 @@ export class PdfStudioService {
       ];
       this.redactions.update(copy);
       this.textEdits.update(copy);
-      this.activePageIndex.set(pageIndex + 1);
+      this.selectPage(pageIndex + 1);
       this.toast.show(`Duplicated page ${pageIndex + 1}.`, 'success');
     });
   }
@@ -445,10 +505,11 @@ export class PdfStudioService {
       return;
     }
     await this.change('Deleting page…', async () => {
-      this.accept(await this.callWorker<EngineResult>({ type: 'deletePage', pageIndex }));
+      this.accept(await this.callWorker<EngineResult>({ type: 'deletePage', pageIndex }), true);
       this.remapStagedPages((page) => (page === pageIndex ? -1 : page > pageIndex ? page - 1 : page));
       const last = this.pages().length - 1;
-      this.activePageIndex.update((page) => Math.min(page > pageIndex ? page - 1 : page, last));
+      const page = this.activePageIndex();
+      this.selectPage(Math.min(page > pageIndex ? page - 1 : page, last));
       this.toast.show(`Deleted page ${pageIndex + 1}.`, 'info');
     });
   }
@@ -456,9 +517,9 @@ export class PdfStudioService {
   async insertBlankPage(afterIndex?: number): Promise<void> {
     const idx = afterIndex ?? this.activePageIndex();
     await this.change('Inserting blank page…', async () => {
-      this.accept(await this.callWorker<EngineResult>({ type: 'insertBlankPage', afterIndex: idx }));
+      this.accept(await this.callWorker<EngineResult>({ type: 'insertBlankPage', afterIndex: idx }), true);
       this.remapStagedPages((page) => (page > idx ? page + 1 : page));
-      this.activePageIndex.set(idx + 1);
+      this.selectPage(idx + 1);
       this.toast.show('Inserted a blank page.', 'success');
     });
   }
@@ -467,7 +528,7 @@ export class PdfStudioService {
     await this.change(`Merging ${file.name}…`, async () => {
       const otherBytes = new Uint8Array(await file.arrayBuffer());
       const res = await this.callWorker<EngineResult & { addedPages: number }>({ type: 'mergePdf', otherBytes });
-      this.accept(res);
+      this.accept(res, true);
       this.toast.show(`Added ${res.addedPages} ${res.addedPages === 1 ? 'page' : 'pages'} from ${file.name}.`, 'success');
     });
   }
@@ -525,6 +586,40 @@ export class PdfStudioService {
     this.toast.show(`Exported ${outName}`, 'success');
   }
 
+  /** Opens the browser's own print window on the document as it stands. */
+  printPdf(): void {
+    const bytes = this.currentBytes();
+    if (!bytes || this.busy()) return;
+    if (this.pendingCount() > 0) {
+      this.toast.show('Apply or remove what is staged before printing: a printout would still show the original.', 'danger', 6000);
+      return;
+    }
+    if (navigator.pdfViewerEnabled === false) {
+      this.toast.show('This browser cannot print a PDF from a page. Export it, and print it from the app that opens it.', 'info', 7000);
+      return;
+    }
+    const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: 'application/pdf' }));
+    document.getElementById('print-frame')?.remove();
+    const frame = document.createElement('iframe');
+    frame.id = 'print-frame';
+    frame.title = 'Printing';
+    frame.setAttribute('aria-hidden', 'true');
+    frame.style.cssText = 'position:fixed;right:0;bottom:0;width:1px;height:1px;border:0;opacity:0';
+    frame.onload = () => {
+      try {
+        frame.contentWindow!.focus();
+        frame.contentWindow!.print();
+      } catch {
+        // A browser that keeps its PDF viewer to itself: open the file there, to print from it.
+        window.open(url, '_blank', 'noopener');
+      }
+    };
+    frame.src = url;
+    document.body.appendChild(frame);
+    // Long enough for the print window to have read it, however long it is left open.
+    window.setTimeout(() => URL.revokeObjectURL(url), 10 * 60 * 1000);
+  }
+
   // --- Undo / Redo ---
 
   async undo(): Promise<void> {
@@ -542,16 +637,22 @@ export class PdfStudioService {
     if (!snap || !now || this.busy()) return;
     if (snap.bytes !== now.bytes) {
       const restored = await this.attempt('Restoring…', async () => {
-        const summary = await this.callWorker<DocumentSummary>({ type: 'loadBytes', bytes: snap.bytes });
+        const before = this.pages();
+        const { summary } = await this.callWorker<EngineResult>({ type: 'loadBytes', bytes: snap.bytes });
+        // Undoing a redaction leaves the pages where they are; undoing a move or a turn does not.
+        const samePages =
+          before.length === summary.pages.length &&
+          before.every((p, i) => p.width === summary.pages[i].width && p.rotation === summary.pages[i].rotation) &&
+          snap.activePageIndex === this.activePageIndex();
+        this.accept({ summary, bytes: snap.bytes }, !samePages);
         this.restore(snap);
-        this.accept({ summary, bytes: snap.bytes });
+        if (!samePages) this.selectPage(snap.activePageIndex);
         await this.afterChange();
       });
       if (!restored) return;
     } else {
-      const samePage = snap.activePageIndex === now.activePageIndex;
       this.restore(snap);
-      if (!samePage) void this.renderActivePage();
+      if (snap.activePageIndex !== now.activePageIndex) this.selectPage(snap.activePageIndex);
     }
     from.update((list) => list.slice(0, -1));
     to.update((list) => [...list.slice(-(MAX_HISTORY - 1)), now]);
@@ -592,19 +693,20 @@ export class PdfStudioService {
   }
 
   /** Takes on the engine's new version of the document. An earlier check no longer describes it. */
-  private accept(res: EngineResult): void {
+  private accept(res: EngineResult, pagesMoved = false): void {
     this.currentBytes.set(res.bytes);
     this.summary.set(res.summary);
+    this.version.update((v) => v + 1);
+    if (pagesMoved) this.layoutVersion.update((v) => v + 1);
     this.lastVerification.set(null);
   }
 
   /** Search results hold places on pages, so they are found again whenever the pages change. */
   private async afterChange(): Promise<void> {
-    if (this.searchMatches().length > 0) {
+    if (this.searchMatches().length > 0 || this.searchBusy()) {
       this.searchMatches.set([]);
       await this.runSearch(undefined, undefined, undefined, true);
     }
-    await this.refreshActivePageAndThumbnails();
   }
 
   /** One change to the document, which undo takes back. A change that fails leaves no undo step behind. */
@@ -642,15 +744,20 @@ export class PdfStudioService {
   }
 
   private resetSessionState(filename: string, bytes: Uint8Array, summary: DocumentSummary): void {
-    this.clearImageUrls();
+    this.searchRun++;
+    this.findOpen.set(false);
+    this.searchBusy.set(false);
+    this.activeTool.set('select');
+    this.version.update((v) => v + 1);
+    this.layoutVersion.update((v) => v + 1);
     this.filename.set(filename);
     this.currentBytes.set(bytes);
     this.keptBytes.set(bytes);
     this.redacted.set(false);
     this.summary.set(summary);
     this.activePageIndex.set(0);
-    // The usual size, or as wide as a small screen allows.
-    this.zoom.set(Math.max(0.5, Math.min(1.2, Math.floor(((window.innerWidth - 72) / (summary.pages[0]?.width || 612)) * 100) / 100)));
+    this.destination.set({ pageIndex: 0, y: 0 });
+    this.fit.set('auto');
     this.redactions.set([]);
     this.textEdits.set([]);
     this.selectedRedactionId.set(null);
@@ -660,65 +767,6 @@ export class PdfStudioService {
     this.lastVerification.set(null);
     this.undoStack.set([]);
     this.redoStack.set([]);
-  }
-
-  private async refreshActivePageAndThumbnails(): Promise<void> {
-    await this.renderActivePage();
-    await this.renderAllThumbnails();
-  }
-
-  async renderActivePage(): Promise<void> {
-    if (!this.hasDocument()) return;
-    const pageIndex = this.activePageIndex();
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const scale = this.zoom() * dpr;
-    const gen = ++this.renderGeneration;
-
-    const [rendered, structure] = await Promise.all([
-      this.callWorker<{ png: Uint8Array; width: number; height: number }>({
-        type: 'renderPage',
-        pageIndex,
-        scale
-      }),
-      this.callWorker<PageStructure>({
-        type: 'getPageStructure',
-        pageIndex
-      })
-    ]);
-
-    if (gen !== this.renderGeneration) return;
-    const prev = this.activePageImageUrl();
-    const blobUrl = URL.createObjectURL(new Blob([new Uint8Array(rendered.png)], { type: 'image/png' }));
-    this.activePageImageUrl.set(blobUrl);
-    this.activePageRenderSize.set({ width: rendered.width, height: rendered.height });
-    this.activePageStructure.set(structure);
-    if (prev) URL.revokeObjectURL(prev);
-  }
-
-  private async renderAllThumbnails(): Promise<void> {
-    const count = this.summary()?.pageCount ?? 0;
-    const prevMap = this.thumbnails();
-    const nextMap: Record<number, string> = {};
-
-    for (let i = 0; i < count; i++) {
-      const rendered = await this.callWorker<{ png: Uint8Array; width: number; height: number }>({
-        type: 'renderPage',
-        pageIndex: i,
-        scale: 0.3
-      });
-      nextMap[i] = URL.createObjectURL(new Blob([new Uint8Array(rendered.png)], { type: 'image/png' }));
-    }
-
-    this.thumbnails.set(nextMap);
-    Object.values(prevMap).forEach((url) => URL.revokeObjectURL(url));
-  }
-
-  private clearImageUrls(): void {
-    const prev = this.activePageImageUrl();
-    if (prev) URL.revokeObjectURL(prev);
-    this.activePageImageUrl.set(null);
-    Object.values(this.thumbnails()).forEach((url) => URL.revokeObjectURL(url));
-    this.thumbnails.set({});
   }
 
   private triggerDownload(bytes: Uint8Array, filename: string): void {

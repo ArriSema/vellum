@@ -1,5 +1,6 @@
 import { ChangeDetectionStrategy, Component, inject } from '@angular/core';
 import { FormsModule } from '@angular/forms';
+import { RedactionMark, TextEditItem } from '../engine/pdf-models';
 import { PdfStudioService } from '../engine/pdf-worker.service';
 import { IconComponent } from '../ui/icon/icon.component';
 
@@ -110,7 +111,7 @@ import { IconComponent } from '../ui/icon/icon.component';
             <button
               type="button"
               class="min-w-0 flex-1 text-left"
-              (click)="jumpToRedaction(mark.pageIndex, mark.id)"
+              (click)="jumpToRedaction(mark)"
             >
               <div class="flex items-center gap-1.5">
                 <span
@@ -156,7 +157,7 @@ import { IconComponent } from '../ui/icon/icon.component';
             <button
               type="button"
               class="min-w-0 flex-1 text-left"
-              (click)="jumpToTextEdit(edit.pageIndex, edit.id)"
+              (click)="jumpToTextEdit(edit)"
             >
               <div class="flex items-center gap-1.5">
                 <span class="vl-pill bg-accent-soft px-1.5 py-0 text-[0.6875rem] font-semibold text-accent">
@@ -196,13 +197,13 @@ export class QueuePanelComponent {
   protected readonly studio = inject(PdfStudioService);
   protected readonly Math = Math;
 
-  protected jumpToRedaction(pageIndex: number, id: string): void {
-    void this.studio.selectPage(pageIndex);
-    this.studio.selectedRedactionId.set(id);
+  protected jumpToRedaction(mark: RedactionMark): void {
+    this.studio.selectPage(mark.pageIndex, mark.rect[1], mark.rect);
+    this.studio.selectedRedactionId.set(mark.id);
   }
 
-  protected jumpToTextEdit(pageIndex: number, id: string): void {
-    void this.studio.selectPage(pageIndex);
-    this.studio.selectedTextEditId.set(id);
+  protected jumpToTextEdit(edit: TextEditItem): void {
+    this.studio.selectPage(edit.pageIndex, edit.rect[1], edit.rect);
+    this.studio.selectedTextEditId.set(edit.id);
   }
 }

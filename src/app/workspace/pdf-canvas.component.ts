@@ -1,595 +1,367 @@
-import { ChangeDetectionStrategy, Component, ElementRef, computed, effect, inject, signal, viewChild } from '@angular/core';
-import { FormsModule } from '@angular/forms';
-import { PageTextLine, PdfFontFamily, PdfRect, RedactionMark, SearchMatch, TextEditItem } from '../engine/pdf-models';
+import {
+  ChangeDetectionStrategy,
+  Component,
+  DestroyRef,
+  ElementRef,
+  HostListener,
+  afterNextRender,
+  afterRenderEffect,
+  computed,
+  effect,
+  inject,
+  signal,
+  untracked,
+  viewChild
+} from '@angular/core';
+import { PagePlace } from '../engine/pdf-models';
 import { PdfStudioService } from '../engine/pdf-worker.service';
+import { FindBarComponent } from '../reader/find-bar.component';
+import { PageLayout, layOutPages, pageAt } from '../reader/page-layout';
+import { steadySelection } from '../reader/text-layer';
 import { IconComponent } from '../ui/icon/icon.component';
+import { PageViewComponent } from './page-view.component';
 
-interface ActiveTextDraft {
-  editingId?: string;
-  kind: 'add' | 'replace';
-  originalRect?: PdfRect;
-  rect: PdfRect;
-  text: string;
-  font: PdfFontFamily;
-  fontSize: number;
-  colorHex: string;
+/** A point of a page (in points), and where in the window it is to be kept (in pixels). */
+interface Anchor {
+  pageIndex: number;
+  x: number;
+  y: number;
+  atX: number;
+  atY: number;
 }
 
+/** The document as one scrolling column. Only the pages near the window are there; the rest are empty room. */
 @Component({
   selector: 'vl-pdf-canvas',
   standalone: true,
-  imports: [FormsModule, IconComponent],
+  imports: [IconComponent, PageViewComponent, FindBarComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
-    <div class="relative flex h-full w-full flex-col overflow-hidden bg-canvas/55">
-      <!-- Scrollable page stage -->
-      <div class="flex flex-1 items-start overflow-auto px-6 pb-20 pt-6">
-        @if (studio.activePage(); as page) {
-          <div
-            #pageFrame
-            class="relative mx-auto flex-none select-none bg-white shadow-lg ring-1 ring-line/70 transition-[width,height] duration-150"
-            [style.width.px]="displayWidth()"
-            [style.height.px]="displayHeight()"
-            [class.cursor-crosshair]="studio.activeTool() === 'blackout' || studio.activeTool() === 'erase'"
-            [class.cursor-text]="studio.activeTool() === 'text'"
-            (pointerdown)="onStagePointerDown($event)"
-            (pointermove)="onStagePointerMove($event)"
-            (pointerup)="onStagePointerUp($event)"
-            (pointercancel)="dragStart = null; dragRect.set(null)"
-          >
-            <!-- Rendered MuPDF page bitmap -->
-            @if (studio.activePageImageUrl(); as imgUrl) {
-              <img
-                [src]="imgUrl"
-                [alt]="'Page ' + (page.index + 1)"
-                class="pointer-events-none block h-full w-full select-none"
-                draggable="false"
-              />
-            } @else {
-              <div class="flex h-full w-full items-center justify-center text-sm text-ink-faint">
-                Rendering page…
-              </div>
-            }
-
-            <!-- Detected image blocks outline in blackout/erase modes so users see strippable images -->
-            @if (studio.activeTool() === 'blackout' || studio.activeTool() === 'erase') {
-              @for (img of studio.activePageStructure()?.images ?? []; track $index) {
-                <div
-                  class="pointer-events-none absolute border border-dashed border-accent/45 bg-accent/[0.04]"
-                  [style.left.%]="toLeftPct(img.rect)"
-                  [style.top.%]="toTopPct(img.rect)"
-                  [style.width.%]="toWidthPct(img.rect)"
-                  [style.height.%]="toHeightPct(img.rect)"
-                >
-                  <span class="absolute -top-4 left-0 rounded bg-accent px-1 text-[0.6875rem] font-medium leading-4 text-on-accent">
-                    Image
-                  </span>
-                </div>
-              }
-            }
-
-            <!-- Existing clickable text lines in Edit Text mode -->
-            @if (studio.activeTool() === 'text') {
-              @for (line of studio.activePageStructure()?.lines ?? []; track line.id) {
-                <button
-                  type="button"
-                  class="absolute rounded-sm border border-transparent bg-accent/[0.05] text-left transition-colors hover:border-accent hover:bg-accent/15"
-                  [style.left.%]="toLeftPct(line.rect)"
-                  [style.top.%]="toTopPct(line.rect)"
-                  [style.width.%]="toWidthPct(line.rect)"
-                  [style.height.%]="toHeightPct(line.rect)"
-                  (pointerdown)="$event.stopPropagation()"
-                  (click)="openLineEditor(line, $event)"
-                  [title]="'Click to edit: ' + line.text"
-                ></button>
-              }
-            }
-
-            <!-- Search match highlights -->
-            @for (match of studio.activePageSearchMatches(); track match.id) {
-              <button
-                type="button"
-                class="absolute rounded-sm border border-warn bg-warn/25 transition-colors hover:bg-warn/40"
-                [style.left.%]="toLeftPct(match.rect)"
-                [style.top.%]="toTopPct(match.rect)"
-                [style.width.%]="toWidthPct(match.rect)"
-                [style.height.%]="toHeightPct(match.rect)"
-                (pointerdown)="$event.stopPropagation()"
-                (click)="stageSingleMatch(match, $event)"
-                [title]="'Click to stage redaction for: ' + match.text"
-              ></button>
-            }
-
-            <!-- Staged Redaction Marks (Blackout & Erase) -->
-            @for (mark of studio.activePageRedactions(); track mark.id) {
-              <div
-                class="group absolute flex items-center justify-center rounded-[2px] transition-shadow"
-                [class]="
-                  mark.mode === 'blackout'
-                    ? 'border border-danger/80 vl-hatch-blackout text-white'
-                    : 'border-2 border-dashed border-danger vl-hatch-erase text-danger'
-                "
-                [class.ring-2]="studio.selectedRedactionId() === mark.id"
-                [class.ring-accent]="studio.selectedRedactionId() === mark.id"
-                [style.left.%]="toLeftPct(mark.rect)"
-                [style.top.%]="toTopPct(mark.rect)"
-                [style.width.%]="toWidthPct(mark.rect)"
-                [style.height.%]="toHeightPct(mark.rect)"
-                [style.background-color]="mark.mode === 'blackout' && mark.colorHex !== '#000000' ? mark.colorHex : null"
-                (pointerdown)="$event.stopPropagation()"
-                (click)="studio.selectedRedactionId.set(mark.id)"
-              >
-                @if (mark.mode === 'blackout' && mark.label) {
-                  <span class="truncate px-1 font-sans text-[0.6875rem] font-bold uppercase tracking-wider text-white drop-shadow">
-                    {{ mark.label }}
-                  </span>
-                } @else if (mark.mode === 'erase') {
-                  <span class="truncate rounded bg-white/90 px-1 text-[0.6875rem] font-bold uppercase tracking-wider text-danger">
-                    Erase
-                  </span>
-                }
-
-                <!-- Floating quick controls on hover / selection -->
-                <div
-                  class="absolute -top-8 right-0 z-20 hidden items-center gap-1 rounded-full border border-line bg-surface px-1.5 py-0.5 text-xs text-ink shadow-md group-hover:flex"
-                  [class.!flex]="studio.selectedRedactionId() === mark.id"
-                >
-                  <button
-                    type="button"
-                    class="rounded-full px-1.5 py-0.5 text-[0.6875rem] font-semibold text-ink-soft hover:bg-ink/10 hover:text-ink"
-                    (click)="toggleMarkMode(mark, $event)"
-                    [title]="mark.mode === 'blackout' ? 'Switch to Erase' : 'Switch to Blackout'"
-                  >
-                    {{ mark.mode === 'blackout' ? 'Erase' : 'Blackout' }}
-                  </button>
-                  <button
-                    type="button"
-                    class="rounded-full p-0.5 text-ink-faint hover:bg-danger-soft hover:text-danger"
-                    (click)="removeMark(mark.id, $event)"
-                    aria-label="Remove staged redaction"
-                  >
-                    <vl-icon name="close" [size]="14" />
-                  </button>
-                </div>
-              </div>
-            }
-
-            <!-- Staged Text Edits Preview -->
-            @for (edit of studio.activePageTextEdits(); track edit.id) {
-              <div
-                class="group absolute rounded border border-dashed border-accent bg-white/95 px-1 py-0.5 shadow-sm"
-                [class.ring-2]="studio.selectedTextEditId() === edit.id"
-                [class.ring-accent]="studio.selectedTextEditId() === edit.id"
-                [style.left.%]="toLeftPct(edit.rect)"
-                [style.top.%]="toTopPct(edit.rect)"
-                [style.min-width.%]="toWidthPct(edit.rect)"
-                [style.min-height.%]="toHeightPct(edit.rect)"
-                (pointerdown)="$event.stopPropagation()"
-                (click)="openExistingTextEdit(edit, $event)"
-              >
-                <span
-                  class="block whitespace-pre-wrap leading-tight"
-                  [style.color]="edit.colorHex"
-                  [style.font-size.px]="edit.fontSize * studio.zoom()"
-                  [style.font-family]="cssFontFamily(edit.font)"
-                >
-                  {{ edit.text }}
-                </span>
-
-                <button
-                  type="button"
-                  class="absolute -right-2 -top-2 hidden h-5 w-5 items-center justify-center rounded-full bg-danger text-surface shadow group-hover:flex"
-                  (click)="removeTextEdit(edit.id, $event)"
-                  aria-label="Remove staged text edit"
-                >
-                  <vl-icon name="close" [size]="14" />
-                </button>
-              </div>
-            }
-
-            <!-- Active live drag rectangle -->
-            @if (dragRect(); as dr) {
-              <div
-                class="pointer-events-none absolute rounded-[2px]"
-                [class]="
-                  studio.activeTool() === 'blackout'
-                    ? 'border-2 border-danger bg-ink/60'
-                    : 'border-2 border-dashed border-danger bg-white/75'
-                "
-                [style.left.%]="toLeftPct(dr)"
-                [style.top.%]="toTopPct(dr)"
-                [style.width.%]="toWidthPct(dr)"
-                [style.height.%]="toHeightPct(dr)"
-              ></div>
-            }
-
-            <!-- Inline floating Text Editor popover -->
-            @if (textDraft(); as draft) {
-              <div
-                class="absolute z-30 w-80 max-w-[92%] rounded-2xl border border-line bg-surface p-3 shadow-xl"
-                [style.left.%]="Math.min(55, Math.max(2, toLeftPct(draft.rect)))"
-                [style.top.%]="Math.min(72, Math.max(2, toTopPct(draft.rect)))"
-                (pointerdown)="$event.stopPropagation()"
-                (click)="$event.stopPropagation()"
-              >
-                <div class="mb-2 flex items-center justify-between">
-                  <span class="vl-eyebrow text-accent">
-                    {{ draft.kind === 'replace' ? 'Edit text' : 'Add text' }}
-                  </span>
-                  <button type="button" class="vl-icon-btn h-6 w-6" (click)="textDraft.set(null)" aria-label="Close">
-                    <vl-icon name="close" [size]="16" />
-                  </button>
-                </div>
-
-                <textarea
-                  rows="2"
-                  class="vl-input mb-2 resize-none text-sm"
-                  placeholder="Enter replacement or new text…"
-                  [ngModel]="draft.text"
-                  (ngModelChange)="updateDraftText($event)"
-                  (keydown.meta.enter)="commitTextDraft()"
-                  (keydown.control.enter)="commitTextDraft()"
-                  autofocus
-                ></textarea>
-
-                <div class="mb-3 flex items-center gap-2 text-xs">
-                  <select
-                    class="rounded-full border border-line bg-canvas px-2 py-1 text-xs text-ink"
-                    [ngModel]="draft.font"
-                    (ngModelChange)="updateDraftFont($event)"
-                  >
-                    <option value="Helv">Helvetica</option>
-                    <option value="TiRo">Times</option>
-                    <option value="Cour">Courier</option>
-                  </select>
-                  <input
-                    type="number"
-                    min="6"
-                    max="72"
-                    class="w-14 rounded-full border border-line bg-canvas px-2 py-1 text-center text-xs text-ink"
-                    [ngModel]="draft.fontSize"
-                    (ngModelChange)="updateDraftSize(+$event || 12)"
-                  />
-                  <input
-                    type="color"
-                    class="h-6 w-7 cursor-pointer rounded border-0 bg-transparent p-0"
-                    [ngModel]="draft.colorHex"
-                    (ngModelChange)="updateDraftColor($event)"
-                  />
-                </div>
-
-                <div class="flex items-center justify-end gap-1.5">
-                  <button type="button" class="vl-btn py-1 text-xs" (click)="textDraft.set(null)">Cancel</button>
-                  <button
-                    type="button"
-                    class="vl-btn-primary py-1 text-xs"
-                    [disabled]="!draft.text.trim()"
-                    (click)="commitTextDraft()"
-                  >
-                    <vl-icon name="check" [size]="16" />
-                    <span>Stage</span>
-                  </button>
-                </div>
-              </div>
-            }
-          </div>
-        }
+    <div class="relative h-full w-full overflow-hidden bg-canvas/55">
+      <div
+        #scroller
+        id="page-scroller"
+        class="h-full w-full overflow-x-auto overflow-y-scroll focus:outline-none"
+        style="overflow-anchor: none"
+        tabindex="0"
+        role="region"
+        aria-label="Document"
+        (scroll)="onScroll()"
+        (wheel)="onWheel($event)"
+      >
+        <div class="relative" [style.width.px]="layout().width" [style.height.px]="layout().height">
+          @for (page of mounted(); track studio.layoutVersion() + ':' + page.index) {
+            <vl-page-view
+              [page]="page"
+              [style.left.px]="(layout().width - layout().widths[page.index]) / 2"
+              [style.top.px]="layout().tops[page.index]"
+              [style.width.px]="layout().widths[page.index]"
+              [style.height.px]="layout().heights[page.index]"
+            />
+          }
+        </div>
       </div>
 
-      <!-- Quiet bottom floating pager + zoom pill -->
-      @if (studio.hasDocument()) {
-        <div
-          class="pointer-events-auto absolute bottom-4 left-1/2 z-20 flex -translate-x-1/2 items-center gap-1 rounded-full border border-line/70 bg-surface/95 px-2.5 py-1 text-xs text-ink shadow-lg backdrop-blur"
-        >
-          <button
-            type="button"
-            class="vl-icon-btn h-7 w-7"
-            [disabled]="studio.activePageIndex() <= 0"
-            (click)="studio.selectPage(studio.activePageIndex() - 1)"
-            title="Previous page"
-            aria-label="Previous page"
-          >
-            <vl-icon name="chevron_left" [size]="16" />
-          </button>
-          <span class="min-w-[4.5rem] text-center font-medium text-ink-soft">
-            {{ studio.activePageIndex() + 1 }} / {{ studio.pages().length }}
-          </span>
-          <button
-            type="button"
-            class="vl-icon-btn h-7 w-7"
-            [disabled]="studio.activePageIndex() >= studio.pages().length - 1"
-            (click)="studio.selectPage(studio.activePageIndex() + 1)"
-            title="Next page"
-            aria-label="Next page"
-          >
-            <vl-icon name="chevron_right" [size]="16" />
-          </button>
-
-          <span class="mx-1 h-4 w-px bg-line"></span>
-
-          <button
-            type="button"
-            class="vl-icon-btn h-7 w-7"
-            (click)="studio.setZoom(studio.zoom() - 0.15)"
-            title="Zoom out"
-            aria-label="Zoom out"
-          >
-            <vl-icon name="zoom_out" [size]="16" />
-          </button>
-          <span class="min-w-[2.75rem] text-center font-mono text-[0.75rem] text-ink-soft">
-            {{ zoomPct() }}%
-          </span>
-          <button
-            type="button"
-            class="vl-icon-btn h-7 w-7"
-            (click)="studio.setZoom(studio.zoom() + 0.15)"
-            title="Zoom in"
-            aria-label="Zoom in"
-          >
-            <vl-icon name="zoom_in" [size]="16" />
-          </button>
-          <button
-            type="button"
-            class="vl-icon-btn h-7 w-7"
-            (click)="studio.setZoom(1.2)"
-            title="Reset zoom"
-            aria-label="Reset zoom"
-          >
-            <vl-icon name="fit_screen" [size]="16" />
-          </button>
-        </div>
+      @if (studio.findOpen()) {
+        <vl-find-bar class="absolute right-4 top-3 z-40 max-w-[calc(100%-2rem)]" />
       }
+
+      <!-- Quiet floating pager and zoom -->
+      <div
+        class="absolute bottom-4 left-1/2 z-40 flex -translate-x-1/2 items-center gap-1 rounded-full border border-line/70 bg-surface/95 px-2.5 py-1 text-xs text-ink shadow-lg backdrop-blur"
+      >
+        <button
+          type="button"
+          class="vl-icon-btn h-7 w-7"
+          [disabled]="studio.activePageIndex() <= 0"
+          (click)="studio.selectPage(studio.activePageIndex() - 1)"
+          title="Previous page"
+          aria-label="Previous page"
+        >
+          <vl-icon name="chevron_left" [size]="16" />
+        </button>
+        <span class="flex items-center gap-1 whitespace-nowrap font-medium text-ink-soft">
+          <input
+            #pageBox
+            id="page-number"
+            type="text"
+            inputmode="numeric"
+            class="w-9 rounded-full border border-transparent bg-canvas px-1 py-0.5 text-center text-xs text-ink focus:border-accent focus:outline-none"
+            aria-label="Page number"
+            title="Type a page number"
+            [value]="studio.activePageIndex() + 1"
+            (focus)="pageBox.select()"
+            (keydown.enter)="pageBox.blur()"
+            (change)="goToTyped(pageBox)"
+          />
+          / {{ studio.pages().length }}
+        </span>
+        <button
+          type="button"
+          class="vl-icon-btn h-7 w-7"
+          [disabled]="studio.activePageIndex() >= studio.pages().length - 1"
+          (click)="studio.selectPage(studio.activePageIndex() + 1)"
+          title="Next page"
+          aria-label="Next page"
+        >
+          <vl-icon name="chevron_right" [size]="16" />
+        </button>
+
+        <span class="mx-1 h-4 w-px bg-line"></span>
+
+        <button type="button" class="vl-icon-btn h-7 w-7" (click)="zoomBy(1 / 1.15)" title="Zoom out (Ctrl+-)" aria-label="Zoom out">
+          <vl-icon name="zoom_out" [size]="16" />
+        </button>
+        <span class="min-w-[2.75rem] text-center font-mono text-[0.75rem] text-ink-soft">{{ zoomPct() }}%</span>
+        <button type="button" class="vl-icon-btn h-7 w-7" (click)="zoomBy(1.15)" title="Zoom in (Ctrl++)" aria-label="Zoom in">
+          <vl-icon name="zoom_in" [size]="16" />
+        </button>
+        <button
+          type="button"
+          class="vl-icon-btn h-7 w-7"
+          (click)="toggleFit()"
+          [title]="nextFit() === 'width' ? 'Fit the width' : 'Fit the whole page'"
+          [attr.aria-label]="nextFit() === 'width' ? 'Fit the width' : 'Fit the whole page'"
+        >
+          <vl-icon [name]="nextFit() === 'width' ? 'fit_width' : 'fit_page'" [size]="16" />
+        </button>
+      </div>
     </div>
   `
 })
 export class PdfCanvasComponent {
   protected readonly studio = inject(PdfStudioService);
-  protected readonly Math = Math;
+  private readonly scroller = viewChild.required<ElementRef<HTMLElement>>('scroller');
 
-  /** Which page is on screen and how it lies. Applying changes leaves it as it was, and so leaves a draft open. */
-  private readonly pageInView = computed(
-    () => `${this.studio.activePageIndex()} of ${this.studio.pages().length}, ${this.studio.activePage()?.rotation}`
+  private readonly viewport = signal({ width: 0, height: 0 });
+  private readonly scrollTop = signal(0);
+  /** The pages a selection runs over stay, or scrolling on would lose part of it. */
+  private readonly selected = signal<readonly [number, number] | null>(null, { equal: (a, b) => a?.[0] === b?.[0] && a?.[1] === b?.[1] });
+
+  private anchor: Anchor = { pageIndex: untracked(this.studio.activePageIndex), x: 0, y: -20, atX: 0, atY: 0 };
+  /** The last destination gone to. One from before this view opened is not gone to again. */
+  private reached: PagePlace | null = untracked(this.studio.destination);
+  /** Where this component itself last scrolled to, to tell its scrolling from the reader's. */
+  private placedAt: number | null = null;
+
+  protected readonly zoomPct = computed(() => Math.round(this.studio.zoom() * 100));
+  protected readonly nextFit = computed(() => (this.studio.fit() === 'width' ? 'page' : 'width'));
+  private readonly margin = computed(() => (this.viewport().width < 640 ? 10 : 24));
+
+  protected readonly layout = computed<PageLayout>(() =>
+    layOutPages(this.studio.pages(), this.studio.zoom(), this.viewport().width, this.margin())
   );
 
+  private readonly near = computed(
+    () => {
+      const layout = this.layout();
+      const { height } = this.viewport();
+      const top = this.scrollTop();
+      return [pageAt(layout, top - height * 0.75), pageAt(layout, top + height * 1.75)] as const;
+    },
+    { equal: (a, b) => a[0] === b[0] && a[1] === b[1] }
+  );
+
+  protected readonly mounted = computed(() => {
+    const [first, last] = this.near();
+    const selected = this.selected();
+    return this.studio
+      .pages()
+      .filter(({ index }) => (index >= first && index <= last) || (selected && index >= selected[0] && index <= selected[1]));
+  });
+
   constructor() {
-    // A draft belongs to the page and tool it was started with: carried to another page, it would replace the wrong words.
+    const destroyed = inject(DestroyRef);
+    afterNextRender(() => {
+      const el = this.scroller().nativeElement;
+      const observer = new ResizeObserver(() => this.viewport.set({ width: el.clientWidth, height: el.clientHeight }));
+      observer.observe(el);
+      const stopSteadying = steadySelection(el);
+      const onSelection = () => this.selected.set(selectedPages(el));
+      document.addEventListener('selectionchange', onSelection);
+      destroyed.onDestroy(() => {
+        observer.disconnect();
+        stopSteadying();
+        document.removeEventListener('selectionchange', onSelection);
+      });
+      el.focus({ preventScroll: true });
+    });
+
+    // Follows the window for as long as the reader has not chosen a zoom.
     effect(() => {
-      this.pageInView();
+      const fit = this.studio.fit();
+      const { width, height } = this.viewport();
+      this.studio.layoutVersion();
+      const margin = this.margin();
+      const page = untracked(this.studio.activePage);
+      if (!fit || !page || width === 0) return;
+      const across = (width - 2 * margin) / page.width;
+      const zoom = fit === 'width' ? across : fit === 'page' ? Math.min(across, (height - 32) / page.height) : Math.min(1.2, across);
+      this.studio.applyZoom(Math.floor(zoom * 100) / 100);
+    });
+
+    // Text being written belongs to its page and tool.
+    effect(() => {
+      this.studio.layoutVersion();
       this.studio.activeTool();
-      this.textDraft.set(null);
-      this.dragStart = null;
-      this.dragRect.set(null);
+      this.studio.textDraft.set(null);
+    });
+
+    // Once the column has its new size, goes where it was asked to, or keeps its place.
+    afterRenderEffect(() => {
+      const layout = this.layout();
+      const destination = this.studio.destination();
+      untracked(() => {
+        if (destination && destination !== this.reached) {
+          this.reached = destination;
+          this.goTo(destination, layout);
+        } else {
+          this.keepPlace(layout);
+        }
+      });
     });
   }
 
-  private readonly pageFrame = viewChild<ElementRef<HTMLDivElement>>('pageFrame');
-
-  protected dragStart: [number, number] | null = null;
-  protected readonly dragRect = signal<PdfRect | null>(null);
-  protected readonly textDraft = signal<ActiveTextDraft | null>(null);
-
-  protected readonly displayWidth = computed(() => {
-    const p = this.studio.activePage();
-    return p ? Math.round(p.width * this.studio.zoom()) : 612;
-  });
-
-  protected readonly displayHeight = computed(() => {
-    const p = this.studio.activePage();
-    return p ? Math.round(p.height * this.studio.zoom()) : 792;
-  });
-
-  protected readonly zoomPct = computed(() => Math.round(this.studio.zoom() * 100));
-
-  protected toLeftPct(r: PdfRect): number {
-    const w = this.studio.activePage()?.width || 1;
-    return (Math.min(r[0], r[2]) / w) * 100;
-  }
-
-  protected toTopPct(r: PdfRect): number {
-    const h = this.studio.activePage()?.height || 1;
-    return (Math.min(r[1], r[3]) / h) * 100;
-  }
-
-  protected toWidthPct(r: PdfRect): number {
-    const w = this.studio.activePage()?.width || 1;
-    return (Math.abs(r[2] - r[0]) / w) * 100;
-  }
-
-  protected toHeightPct(r: PdfRect): number {
-    const h = this.studio.activePage()?.height || 1;
-    return (Math.abs(r[3] - r[1]) / h) * 100;
-  }
-
-  protected cssFontFamily(font: PdfFontFamily): string {
-    switch (font) {
-      case 'TiRo':
-        return 'Georgia, "Times New Roman", serif';
-      case 'Cour':
-        return '"JetBrains Mono", ui-monospace, monospace';
-      default:
-        return '"Public Sans", Helvetica, Arial, sans-serif';
+  private goTo(place: PagePlace, layout: PageLayout): void {
+    const el = this.scroller().nativeElement;
+    const left = (layout.width - layout.widths[place.pageIndex]) / 2;
+    const top = layout.tops[place.pageIndex];
+    let scrollTop = Math.max(0, top + place.y * layout.zoom - 12);
+    let scrollLeft = el.scrollLeft;
+    if (place.reveal) {
+      // Something to show, such as a match: the page moves only if it is out of sight, and then clear of the edges.
+      const [x0, y0, x1, y1] = place.reveal.map((v) => v * layout.zoom);
+      const seen = top + y0 >= el.scrollTop + 60 && top + y1 <= el.scrollTop + el.clientHeight - 60;
+      scrollTop = seen ? el.scrollTop : Math.max(0, top + y0 - el.clientHeight * 0.3);
+      if (left + x0 < el.scrollLeft || left + x1 > el.scrollLeft + el.clientWidth) scrollLeft = left + x0 - el.clientWidth * 0.3;
     }
+    this.scrollTo(scrollLeft, scrollTop);
+    this.anchor = this.pointAt(0, 0);
   }
 
-  protected onStagePointerDown(event: PointerEvent): void {
-    if (event.button !== 0 || this.studio.busy()) return;
-    const tool = this.studio.activeTool();
-    const pt = this.clientToPdfPoint(event);
-    if (!pt) return;
+  private keepPlace(layout: PageLayout): void {
+    const a = this.anchor;
+    const pageIndex = Math.min(a.pageIndex, layout.tops.length - 1);
+    if (pageIndex < 0) return;
+    const left = (layout.width - layout.widths[pageIndex]) / 2;
+    this.scrollTo(left + a.x * layout.zoom - a.atX, layout.tops[pageIndex] + a.y * layout.zoom - a.atY);
+  }
 
-    this.studio.selectedRedactionId.set(null);
-    this.studio.selectedTextEditId.set(null);
+  private scrollTo(left: number, top: number): void {
+    const el = this.scroller().nativeElement;
+    el.scrollLeft = left;
+    el.scrollTop = top;
+    this.placedAt = el.scrollTop;
+    this.scrollTop.set(el.scrollTop);
+  }
 
-    if (tool === 'blackout' || tool === 'erase') {
-      this.textDraft.set(null);
-      this.dragStart = pt;
-      this.dragRect.set([pt[0], pt[1], pt[0], pt[1]]);
-      (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+  /** What part of which page is at a point of the window. */
+  private pointAt(atX: number, atY: number): Anchor {
+    const el = this.scroller().nativeElement;
+    const layout = this.layout();
+    const pageIndex = pageAt(layout, el.scrollTop + atY);
+    const left = (layout.width - layout.widths[pageIndex]) / 2;
+    return {
+      pageIndex,
+      x: (el.scrollLeft + atX - left) / layout.zoom,
+      y: (el.scrollTop + atY - layout.tops[pageIndex]) / layout.zoom,
+      atX,
+      atY
+    };
+  }
+
+  protected onScroll(): void {
+    const el = this.scroller().nativeElement;
+    this.scrollTop.set(el.scrollTop);
+    // Going to the last, short page does not bring it to the top, yet it is the page that was asked for.
+    if (this.placedAt !== null && Math.abs(el.scrollTop - this.placedAt) < 2) return;
+    this.placedAt = null;
+    this.anchor = this.pointAt(0, 0);
+    this.studio.activePageIndex.set(pageAt(this.layout(), el.scrollTop + el.clientHeight * 0.4));
+  }
+
+  protected onWheel(event: WheelEvent): void {
+    // Also how a pinch on a trackpad arrives.
+    if (!event.ctrlKey && !event.metaKey) return;
+    event.preventDefault();
+    const box = this.scroller().nativeElement.getBoundingClientRect();
+    const by = Math.max(-25, Math.min(25, event.deltaY));
+    this.zoomBy(Math.exp(-by * 0.01), event.clientX - box.left, event.clientY - box.top);
+  }
+
+  /** Zooms about a point of the window, or its middle. */
+  protected zoomBy(factor: number, atX = this.viewport().width / 2, atY = this.viewport().height / 2): void {
+    this.anchor = this.pointAt(atX, atY);
+    this.studio.setZoom(this.studio.zoom() * factor);
+  }
+
+  protected toggleFit(): void {
+    const fit = this.nextFit();
+    this.studio.fit.set(fit);
+    // A whole page is worth seeing from its top.
+    if (fit === 'page') this.studio.selectPage(this.studio.activePageIndex());
+  }
+
+  protected goToTyped(box: HTMLInputElement): void {
+    const wanted = Number.parseInt(box.value, 10);
+    if (Number.isFinite(wanted)) {
+      this.studio.selectPage(Math.max(1, Math.min(this.studio.pages().length, wanted)) - 1);
+    }
+    box.value = String(this.studio.activePageIndex() + 1);
+  }
+
+  @HostListener('window:keydown', ['$event'])
+  protected onKey(event: KeyboardEvent): void {
+    const target = event.target as HTMLElement;
+    if (target.closest('input, textarea, select, dialog, [contenteditable]')) return;
+    if (event.altKey) return;
+
+    if (event.ctrlKey || event.metaKey) {
+      if (event.key === '+' || event.key === '=') this.zoomBy(1.15);
+      else if (event.key === '-') this.zoomBy(1 / 1.15);
+      else if (event.key === '0') this.studio.fit.set('auto');
+      else if (event.key.toLowerCase() === 'a') this.selectPageText();
+      else return;
+      event.preventDefault();
       return;
     }
 
-    if (tool === 'text') {
-      const page = this.studio.activePage();
-      const maxX = page ? page.width - 16 : 580;
-      const maxY = page ? page.height - 20 : 760;
-      const fontSize = this.studio.activeTextSize();
-      const x = Math.min(pt[0], maxX - 60);
-      const y = Math.min(pt[1], maxY - fontSize);
-      this.textDraft.set({
-        kind: 'add',
-        rect: [x, y, Math.min(maxX, x + 220), y + fontSize * 1.6],
-        text: '',
-        font: this.studio.activeTextFont(),
-        fontSize,
-        colorHex: this.studio.activeTextColor()
-      });
-    }
+    const el = this.scroller().nativeElement;
+    const sideways = el.scrollWidth > el.clientWidth + 1;
+    const page = this.studio.activePageIndex();
+    const screenful = el.clientHeight * 0.9;
+    // Space and Enter press a button, wherever it is; everything else reads on.
+    const onControl = !!target.closest('button, a');
+    if (event.key === 'ArrowLeft' && !sideways && !event.shiftKey) this.studio.selectPage(page - 1);
+    else if (event.key === 'ArrowRight' && !sideways && !event.shiftKey) this.studio.selectPage(page + 1);
+    else if (event.shiftKey && event.key !== ' ') return;
+    else if (event.key === 'Home') el.scrollTo({ top: 0 });
+    else if (event.key === 'End') el.scrollTo({ top: el.scrollHeight });
+    else if (event.key === 'PageDown') el.scrollBy({ top: screenful });
+    else if (event.key === 'PageUp') el.scrollBy({ top: -screenful });
+    else if (event.key === 'ArrowDown') el.scrollBy({ top: 60 });
+    else if (event.key === 'ArrowUp') el.scrollBy({ top: -60 });
+    else if (event.key === ' ' && !onControl) el.scrollBy({ top: event.shiftKey ? -screenful : screenful });
+    else return;
+    event.preventDefault();
   }
 
-  protected onStagePointerMove(event: PointerEvent): void {
-    if (!this.dragStart) return;
-    const pt = this.clientToPdfPoint(event);
-    if (!pt) return;
-    this.dragRect.set([
-      Math.min(this.dragStart[0], pt[0]),
-      Math.min(this.dragStart[1], pt[1]),
-      Math.max(this.dragStart[0], pt[0]),
-      Math.max(this.dragStart[1], pt[1])
-    ]);
+  /** Select all takes the page being read, not the few pages that happen to be drawn. */
+  private selectPageText(): void {
+    const layer = this.scroller().nativeElement.querySelector(`[data-page="${this.studio.activePageIndex()}"] .vl-text-layer`);
+    if (layer) document.getSelection()?.selectAllChildren(layer);
   }
+}
 
-  protected onStagePointerUp(event: PointerEvent): void {
-    if (!this.dragStart) return;
-    const rect = this.dragRect();
-    this.dragStart = null;
-    this.dragRect.set(null);
-    try {
-      (event.currentTarget as HTMLElement).releasePointerCapture(event.pointerId);
-    } catch {
-      /* ignore */
-    }
-    if (!rect) return;
-    if (rect[2] - rect[0] < 5 || rect[3] - rect[1] < 5) return;
-    const mode = this.studio.activeTool() === 'erase' ? 'erase' : 'blackout';
-    this.studio.addRedaction(rect, mode, { source: 'manual' });
-  }
-
-  protected openLineEditor(line: PageTextLine, event: MouseEvent): void {
-    event.stopPropagation();
-    const mappedFont: PdfFontFamily = /cour|mono/i.test(line.fontName)
-      ? 'Cour'
-      : /time|serif/i.test(line.fontName)
-        ? 'TiRo'
-        : 'Helv';
-    const pad = 1.5;
-    const expanded: PdfRect = [
-      Math.max(0, line.rect[0] - pad),
-      Math.max(0, line.rect[1] - pad),
-      line.rect[2] + pad,
-      line.rect[3] + pad
-    ];
-    this.textDraft.set({
-      kind: 'replace',
-      originalRect: expanded,
-      rect: [line.rect[0], line.rect[1], Math.max(line.rect[2] + 40, line.rect[0] + 180), line.rect[3] + 6],
-      text: line.text.trim(),
-      font: mappedFont,
-      fontSize: Math.max(8, Math.min(48, Math.round(line.fontSize))),
-      colorHex: line.colorHex
-    });
-  }
-
-  protected openExistingTextEdit(edit: TextEditItem, event: MouseEvent): void {
-    event.stopPropagation();
-    this.studio.selectedTextEditId.set(edit.id);
-    this.textDraft.set({
-      editingId: edit.id,
-      kind: edit.kind,
-      originalRect: edit.originalRect,
-      rect: edit.rect,
-      text: edit.text,
-      font: edit.font,
-      fontSize: edit.fontSize,
-      colorHex: edit.colorHex
-    });
-  }
-
-  protected updateDraftText(text: string): void {
-    this.textDraft.update((d) => (d ? { ...d, text } : null));
-  }
-
-  protected updateDraftFont(font: string): void {
-    if (font !== 'Helv' && font !== 'TiRo' && font !== 'Cour') return;
-    this.textDraft.update((d) => (d ? { ...d, font } : null));
-  }
-
-  protected updateDraftSize(fontSize: number): void {
-    this.textDraft.update((d) => (d ? { ...d, fontSize } : null));
-  }
-
-  protected updateDraftColor(colorHex: string): void {
-    this.textDraft.update((d) => (d ? { ...d, colorHex } : null));
-  }
-
-  protected commitTextDraft(): void {
-    const draft = this.textDraft();
-    if (!draft || !draft.text.trim()) return;
-    if (draft.editingId) {
-      this.studio.updateTextEdit(draft.editingId, {
-        text: draft.text,
-        font: draft.font,
-        fontSize: draft.fontSize,
-        colorHex: draft.colorHex
-      });
-    } else {
-      this.studio.addTextEdit({
-        pageIndex: this.studio.activePageIndex(),
-        kind: draft.kind,
-        originalRect: draft.originalRect,
-        rect: draft.rect,
-        text: draft.text,
-        font: draft.font,
-        fontSize: draft.fontSize,
-        colorHex: draft.colorHex
-      });
-    }
-    this.textDraft.set(null);
-  }
-
-  protected stageSingleMatch(match: SearchMatch, event: MouseEvent): void {
-    event.stopPropagation();
-    const mode = this.studio.activeTool() === 'erase' ? 'erase' : 'blackout';
-    this.studio.stageMatchesForRedaction([match], mode);
-  }
-
-  protected toggleMarkMode(mark: RedactionMark, event: MouseEvent): void {
-    event.stopPropagation();
-    const nextMode = mark.mode === 'blackout' ? 'erase' : 'blackout';
-    this.studio.updateRedaction(mark.id, {
-      mode: nextMode,
-      colorHex: nextMode === 'blackout' ? this.studio.blackoutColor() : '#FFFFFF',
-      label: nextMode === 'blackout' ? this.studio.blackoutLabel() : ''
-    });
-  }
-
-  protected removeMark(id: string, event: MouseEvent): void {
-    event.stopPropagation();
-    this.studio.removeRedaction(id);
-  }
-
-  protected removeTextEdit(id: string, event: MouseEvent): void {
-    event.stopPropagation();
-    this.studio.removeTextEdit(id);
-  }
-
-  private clientToPdfPoint(event: PointerEvent): [number, number] | null {
-    const frame = this.pageFrame()?.nativeElement;
-    const page = this.studio.activePage();
-    if (!frame || !page) return null;
-    const box = frame.getBoundingClientRect();
-    if (box.width <= 0 || box.height <= 0) return null;
-    const nx = Math.max(0, Math.min(1, (event.clientX - box.left) / box.width));
-    const ny = Math.max(0, Math.min(1, (event.clientY - box.top) / box.height));
-    return [nx * page.width, ny * page.height];
-  }
+function selectedPages(scroller: HTMLElement): readonly [number, number] | null {
+  const selection = document.getSelection();
+  if (!selection || selection.isCollapsed) return null;
+  const pageOf = (node: Node | null): number | null => {
+    const page = (node instanceof Element ? node : node?.parentElement)?.closest<HTMLElement>('[data-page]');
+    return page && scroller.contains(page) ? Number(page.dataset['page']) : null;
+  };
+  const a = pageOf(selection.anchorNode);
+  const b = pageOf(selection.focusNode);
+  if (a === null && b === null) return null;
+  return [Math.min(a ?? b!, b ?? a!), Math.max(a ?? b!, b ?? a!)];
 }

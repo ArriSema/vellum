@@ -1,15 +1,15 @@
 /// <reference lib="webworker" />
 
-import { MuPdfCore, MuPdfModule } from './mupdf-core';
+import { MuPdfCore, MuPdfModule, PasswordError } from './mupdf-core';
 import type { PdfMetadata, RedactionMark, SanitizeOptions, TextEditItem } from './pdf-models';
 
 type WorkerCommand =
   | { type: 'init' }
-  | { type: 'loadBytes'; bytes: Uint8Array }
+  | { type: 'loadBytes'; bytes: Uint8Array; password?: string }
   | { type: 'loadSample' }
   | { type: 'renderPage'; pageIndex: number; scale: number }
   | { type: 'getPageStructure'; pageIndex: number }
-  | { type: 'search'; query: string; regex: boolean; caseSensitive: boolean }
+  | { type: 'search'; query: string; regex: boolean; caseSensitive: boolean; fromPage: number; toPage: number }
   | { type: 'applyEdits'; redactions: RedactionMark[]; textEdits: TextEditItem[]; sanitize?: SanitizeOptions }
   | { type: 'rotatePage'; pageIndex: number; deltaDegrees: 90 | -90 }
   | { type: 'reorderPages'; newOrder: number[] }
@@ -68,7 +68,8 @@ addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
         result = { ready: true };
         break;
       case 'loadBytes':
-        result = core.loadBytes(command.bytes);
+        // The bytes go back too: they are not those sent if a password was taken off.
+        result = { summary: core.loadBytes(command.bytes, command.password), bytes: core.getBytes() };
         break;
       case 'loadSample':
         result = core.loadSampleDocument();
@@ -80,7 +81,12 @@ addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
         result = core.getPageStructure(command.pageIndex);
         break;
       case 'search':
-        result = core.searchDocument(command.query, { regex: command.regex, caseSensitive: command.caseSensitive });
+        result = core.searchDocument(
+          command.query,
+          { regex: command.regex, caseSensitive: command.caseSensitive },
+          command.fromPage,
+          command.toPage
+        );
         break;
       case 'applyEdits': {
         const applied = core.applyEditsAndRedactions(command.redactions, command.textEdits, command.sanitize);
@@ -122,6 +128,6 @@ addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
 
     postMessage({ id, ok: true, result });
   } catch (err) {
-    postMessage({ id, ok: false, error: err instanceof Error ? err.message : String(err) });
+    postMessage({ id, ok: false, error: err instanceof Error ? err.message : String(err), code: err instanceof PasswordError ? err.code : undefined });
   }
 });

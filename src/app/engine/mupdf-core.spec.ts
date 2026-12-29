@@ -1,6 +1,6 @@
 import * as mupdf from 'mupdf';
 import { describe, expect, it } from 'vitest';
-import { MuPdfCore } from './mupdf-core';
+import { MuPdfCore, PasswordError } from './mupdf-core';
 import { DEFAULT_SANITIZE_OPTIONS, PII_PRESETS, RedactionMark, TextEditItem } from './pdf-models';
 
 describe('MuPdfCore — True Redaction & PDF Editing Engine', () => {
@@ -471,5 +471,64 @@ describe('documents and pages', () => {
     expect(raw(result.bytes)).not.toMatch(/FILESECRET|XMPSECRET|PIECESECRET/);
     expect(core.extractPageText(0)).toContain('x');
     expect(open(result.bytes).findPage(0).getInheritable('Resources').get('Font').get('AA').isNull()).toBe(false);
+  });
+
+  it('opens a locked PDF only with its password, and keeps it unlocked through later changes', () => {
+    const plain = open(pdf(line(700, 'Behind the lock')));
+    const locked = new Uint8Array(plain.saveToBuffer('encrypt=aes-256,user-password=right,owner-password=other').asUint8Array());
+    const core = load(pdf(line(700, 'Already open')));
+    for (const wrong of [undefined, 'nope']) {
+      expect(() => core.loadBytes(locked, wrong)).toThrow(PasswordError);
+      expect(core.extractPageText(0)).toContain('Already open');
+    }
+    core.loadBytes(locked, 'right');
+    expect(core.extractPageText(0)).toContain('Behind the lock');
+    expect(open(core.getBytes()).needsPassword()).toBe(false);
+    expect(open(core.rotatePage(0, 90).bytes).needsPassword()).toBe(false);
+  });
+
+  it('gives links and bookmarks their places, and leaves out links that a reader should not follow', () => {
+    const doc = open(pdf(line(700, 'one')));
+    doc.insertPage(-1, doc.addPage([0, 0, 612, 792], 0, doc.newDictionary(), ''));
+    const place = doc.formatLinkURI({ type: 'XYZ', chapter: 0, page: 1, x: 0, y: 300, width: 0, height: 0, zoom: 0 });
+    const page = doc.loadPage(0);
+    page.createLink([10, 20, 110, 40], 'https://example.com/a');
+    page.createLink([10, 50, 110, 70], place);
+    page.createLink([10, 80, 110, 100], 'file:///etc/passwd');
+    page.createLink([10, 110, 110, 130], 'javascript:alert(1)');
+    doc.outlineIterator().insert({ title: 'Second', uri: place, open: false });
+
+    const core = load(new Uint8Array(doc.saveToBuffer('').asUint8Array()));
+    const links = core.getPageStructure(0).links;
+    expect(links.map((l) => l.href)).toEqual(['https://example.com/a', null]);
+    expect(links[0].rect.map(Math.round)).toEqual([10, 20, 110, 40]);
+    expect(links[1].target?.pageIndex).toBe(1);
+    expect(links[1].target?.y).toBeCloseTo(300, 0);
+    const [entry] = core.getSummary().outline;
+    expect(entry.title).toBe('Second');
+    expect(entry.target?.pageIndex).toBe(1);
+  });
+
+  it('searches a range of pages, with match names that stay distinct across ranges', () => {
+    const core = new MuPdfCore(mupdf);
+    core.loadSampleDocument();
+    const how = { regex: false, caseSensitive: false };
+    const whole = core.searchDocument('the', how);
+    const parts = [...core.searchDocument('the', how, 0, 1), ...core.searchDocument('the', how, 1, 99)];
+    expect(whole.length).toBeGreaterThan(1);
+    expect(parts).toEqual(whole);
+    expect(new Set(parts.map((m) => m.id)).size).toBe(parts.length);
+  });
+
+  it('says where each line of text starts, how long it is and which way it runs', () => {
+    const core = load(pdf(line(700, 'Level') + ' BT /F1 12 Tf 0 1 -1 0 300 400 Tm (Upwards) Tj ET'));
+    const lines = core.getPageStructure(0).lines;
+    const level = lines.find((l) => l.text.includes('Level'))!;
+    const up = lines.find((l) => l.text.includes('Upwards'))!;
+    expect(level.angle).toBe(0);
+    expect(level.origin[1]).toBeCloseTo(92, 0);
+    expect(level.length).toBeGreaterThan(20);
+    expect(up.angle).toBe(-90);
+    expect(up.length).toBeGreaterThan(40);
   });
 });

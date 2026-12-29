@@ -135,7 +135,7 @@ import { IconComponent } from '../ui/icon/icon.component';
               <button
                 type="button"
                 class="min-w-0 flex-1 text-left"
-                (click)="studio.selectPage(match.pageIndex)"
+                (click)="studio.selectPage(match.pageIndex, match.rect[1], match.rect)"
               >
                 <span class="font-mono font-semibold text-ink">{{ match.text }}</span>
                 <p class="mt-0.5 truncate text-[0.6875rem] text-ink-faint">{{ match.context }}</p>
@@ -198,7 +198,7 @@ export class SearchPanelComponent {
   }
 
   protected stageOne(match: SearchMatch, mode: 'blackout' | 'erase'): void {
-    void this.studio.selectPage(match.pageIndex);
+    this.studio.selectPage(match.pageIndex, match.rect[1], match.rect);
     this.studio.stageMatchesForRedaction([match], mode);
   }
 }
