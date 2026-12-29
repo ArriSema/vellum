@@ -1,6 +1,6 @@
 import { ChangeDetectionStrategy, Component, inject } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { RedactionMark, TextEditItem } from '../engine/pdf-models';
+import { RedactionMark, SignatureItem, TextEditItem } from '../engine/pdf-models';
 import { PdfStudioService } from '../engine/pdf-worker.service';
 import { IconComponent } from '../ui/icon/icon.component';
 
@@ -73,26 +73,39 @@ import { IconComponent } from '../ui/icon/icon.component';
       <!-- Burn-in action card -->
       @if (studio.pendingCount() > 0) {
         <div class="vl-bento gap-2 rounded-2xl p-3">
-          <label class="flex cursor-pointer items-center gap-2 text-xs text-ink-soft">
-            <input
-              type="checkbox"
-              class="h-3.5 w-3.5 rounded accent-accent"
-              [ngModel]="studio.scrubOnApply()"
-              (ngModelChange)="studio.scrubOnApply.set($event)"
-            />
-            <span>Also scrub metadata when applying</span>
-          </label>
+          @if (studio.redactions().length > 0) {
+            <label class="flex cursor-pointer items-center gap-2 text-xs text-ink-soft">
+              <input
+                type="checkbox"
+                class="h-3.5 w-3.5 rounded accent-accent"
+                [ngModel]="studio.scrubOnApply()"
+                (ngModelChange)="studio.scrubOnApply.set($event)"
+              />
+              <span>Also scrub metadata when applying</span>
+            </label>
+            @if (studio.scrubOnApply() && studio.sanitizeOptions().scrubAnnotations && studio.notes().length > 0) {
+              <p class="text-xs leading-5 text-warn">
+                This also deletes {{ studio.notes().length === 1 ? 'the highlight or comment' : 'all ' + studio.notes().length + ' highlights and comments' }}
+                in the document.
+              </p>
+            }
+          }
           <button
             type="button"
-            class="vl-btn-danger w-full py-2 text-xs"
+            class="w-full py-2 text-xs"
+            [class]="studio.redactions().length > 0 ? 'vl-btn-danger' : 'vl-btn-primary'"
             [disabled]="studio.busy()"
             (click)="studio.applyPendingChanges()"
           >
             <vl-icon name="done_all" [size]="16" />
-            <span>Apply for good</span>
+            <span>{{ studio.redactions().length > 0 ? 'Apply for good' : 'Apply' }}</span>
           </button>
           <p class="text-[0.6875rem] leading-4 text-ink-faint">
-            Removes the text, drawing and image pixels under each mark, then checks the saved file. You can still undo until you close it.
+            {{
+              studio.redactions().length > 0
+                ? 'Removes the text, drawing and image pixels under each mark, then checks the saved file. You can still undo until you close it.'
+                : 'Draws this into the page. You can still undo until you close it.'
+            }}
           </p>
         </div>
       }
@@ -179,13 +192,32 @@ import { IconComponent } from '../ui/icon/icon.component';
           </div>
         }
 
+        @for (item of studio.signatures(); track item.id) {
+          <div
+            class="vl-tile flex items-center justify-between gap-2 border p-2.5 text-xs transition-colors"
+            [class]="studio.selectedSignatureId() === item.id ? 'border-accent bg-accent-soft/40' : 'border-line/50 hover:border-line'"
+          >
+            <button type="button" class="min-w-0 flex-1 text-left" (click)="jumpToSignature(item)">
+              <span class="vl-pill bg-accent-soft px-1.5 py-0 text-[0.6875rem] font-semibold text-accent">Signature</span>
+              <span class="ml-1.5 text-[0.6875rem] text-ink-faint">Page {{ item.pageIndex + 1 }}</span>
+            </button>
+            <button
+              type="button"
+              class="vl-icon-btn h-6 w-6 hover:text-danger"
+              (click)="studio.removeSignature(item.id)"
+              aria-label="Remove signature"
+            >
+              <vl-icon name="close" [size]="14" />
+            </button>
+          </div>
+        }
+
         @if (studio.pendingCount() === 0) {
           <div class="flex flex-1 flex-col items-center justify-center rounded-2xl bg-canvas/70 p-6 text-center text-xs text-ink-faint">
             <vl-icon name="ink_marker" [size]="24" class="mb-2 opacity-50" />
             <p class="font-medium text-ink-soft">Nothing staged yet</p>
             <p class="mt-1 leading-relaxed">
-              Draw with Blackout or Erase, click a line with Edit text, or mark every match with Search. Nothing changes
-              in the file until you apply.
+              Draw with Blackout or Erase, or mark every match with Search. Nothing changes in the file until you apply.
             </p>
           </div>
         }
@@ -199,11 +231,16 @@ export class QueuePanelComponent {
 
   protected jumpToRedaction(mark: RedactionMark): void {
     this.studio.selectPage(mark.pageIndex, mark.rect[1], mark.rect);
-    this.studio.selectedRedactionId.set(mark.id);
+    this.studio.select('mark', mark.id);
+  }
+
+  protected jumpToSignature(item: SignatureItem): void {
+    this.studio.selectPage(item.pageIndex, item.rect[1], item.rect);
+    this.studio.select('signature', item.id);
   }
 
   protected jumpToTextEdit(edit: TextEditItem): void {
     this.studio.selectPage(edit.pageIndex, edit.rect[1], edit.rect);
-    this.studio.selectedTextEditId.set(edit.id);
+    this.studio.select('text', edit.id);
   }
 }

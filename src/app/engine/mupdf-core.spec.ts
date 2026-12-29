@@ -182,7 +182,7 @@ describe('MuPdfCore — True Redaction & PDF Editing Engine', () => {
     expect(blanked.summary.pageCount).toBe(5);
 
     // Delete page 4 -> 4 pages
-    const deleted = core.deletePage(4);
+    const deleted = core.deletePages([4]);
     expect(deleted.summary.pageCount).toBe(4);
 
     // Extract page 0 and merge it back -> 5 pages
@@ -446,7 +446,7 @@ describe('documents and pages', () => {
         doc.getTrailer().get('Root').put('StructTreeRoot', doc.addObject(tree));
       })
     );
-    expect(raw(core.deletePage(1).bytes)).not.toMatch(/DELETEDSECRET|TAGSECRET/);
+    expect(raw(core.deletePages([1]).bytes)).not.toMatch(/DELETEDSECRET|TAGSECRET/);
   });
 
   it('scrubs attachments and metadata wherever they hang, and flattens form fields onto the page', () => {
@@ -530,5 +530,190 @@ describe('documents and pages', () => {
     expect(level.length).toBeGreaterThan(20);
     expect(up.angle).toBe(-90);
     expect(up.length).toBeGreaterThan(40);
+  });
+
+  /** A form as many programs make it, one name used by a field on each of two pages. */
+  function form(): Uint8Array {
+    const doc = open(pdf(line(740, 'Form')));
+    doc.insertPage(-1, doc.addPage([0, 0, 612, 792], 0, doc.newDictionary(), ''));
+    const fields = doc.newArray();
+    const add = (page: number, rect: number[], values: Record<string, unknown>) => {
+      const field = doc.addObject({ Type: 'Annot', Subtype: 'Widget', Rect: rect, F: 4 });
+      for (const key of ['Type', 'Subtype']) field.put(key, doc.newName(key === 'Type' ? 'Annot' : 'Widget'));
+      for (const [key, value] of Object.entries(values)) field.put(key, value as never);
+      const obj = doc.findPage(page);
+      if (!obj.get('Annots').isArray()) obj.put('Annots', doc.newArray());
+      obj.get('Annots').push(field);
+      fields.push(field);
+    };
+    const text = (name: string, extra = {}) => ({ FT: doc.newName('Tx'), T: doc.newString(name), DA: doc.newString('/Helv 11 Tf 0 g'), ...extra });
+    add(0, [50, 700, 250, 720], text('who'));
+    add(1, [50, 700, 250, 720], text('who'));
+    add(0, [50, 660, 250, 680], text('code', { MaxLen: 4 }));
+    add(0, [50, 620, 250, 640], text('fixed', { Ff: 1, V: doc.newString('kept') }));
+    const list = doc.newArray();
+    [['CT', 'Cape Town'], ['DB', 'Durban']].forEach((pair) => {
+      const option = doc.newArray();
+      pair.forEach((v) => option.push(doc.newString(v)));
+      list.push(option);
+    });
+    add(0, [50, 580, 250, 600], { ...text('city'), FT: doc.newName('Ch'), Ff: 1 << 17, Opt: list });
+    const acro = doc.newDictionary();
+    acro.put('Fields', fields);
+    acro.put('XFA', doc.newString('OLDXFA'));
+    doc.getTrailer().get('Root').put('AcroForm', acro);
+    return new Uint8Array(doc.saveToBuffer('').asUint8Array());
+  }
+
+  it('fills in a form: twins agree, lengths are kept to, and read-only fields are not offered', () => {
+    const core = load(form());
+    const field = (name: string, page = 0) => core.getSummary().fields.find((f) => f.name === name && f.pageIndex === page)!;
+    expect(core.getSummary().fields.map((f) => f.name)).toEqual(['who', 'code', 'city', 'who']);
+    core.fillField(0, field('who').index, 'who', 'Ann Example');
+    expect(field('who').value).toBe('Ann Example');
+    expect(field('who', 1).value).toBe('Ann Example');
+    core.fillField(0, field('code').index, 'code', '123456');
+    expect(field('code').value).toBe('1234');
+    expect(field('city').options).toEqual([{ value: 'CT', label: 'Cape Town' }, { value: 'DB', label: 'Durban' }]);
+    const { bytes } = core.fillField(0, field('city').index, 'city', 'DB');
+    expect(field('city').value).toBe('DB');
+    expect(raw(bytes)).not.toContain('OLDXFA');
+    const city = open(bytes).loadPage(0).getWidgets().find((w) => w.getName() === 'city')!;
+    const drawn = city.getObject().get('AP').get('N').readStream().asString();
+    expect(drawn).toContain('Durban');
+    expect(drawn).not.toContain('DB');
+    expect(() => core.fillField(0, 0, 'someone else', 'x')).toThrow(/changed/);
+    // It is drawn, not only stored: ink inside the box.
+    const ink = (c: MuPdfCore) => Array.from({ length: 180 }, (_, i) => pixel(c, 52 + i, 84)).filter(([r]) => r < 128).length;
+    expect(ink(core)).toBeGreaterThan(3);
+  });
+
+  it('marks up exactly the words chosen, as standard annotations, and changes and deletes them', () => {
+    const core = load(pdf(line(700, 'Alpha beta gamma') + line(686, 'Delta')));
+    const before = core.getPageStructure(0).lines;
+    core.addMarkup('Highlight', [{ pageIndex: 0, line: 0, start: 5, end: 11 }, { pageIndex: 0, line: 1, start: 0, end: 5 }], '#FFD54A');
+    core.addComment(0, [600, 100], 'Look here', '#8EBBF0');
+    let notes = core.getSummary().notes;
+    expect(notes.map((n) => n.type)).toEqual(['Highlight', 'Text']);
+    expect(notes[0].areas.length).toBe(2);
+    const beta = core.searchDocument('beta', { regex: false, caseSensitive: true })[0].rect;
+    expect(notes[0].areas[0][0]).toBeCloseTo(beta[0] + 1.25, 0);
+    expect(notes[0].areas[0][2]).toBeCloseTo(beta[2] - 1.25, 0);
+    expect(notes[1].rect[2]).toBeLessThanOrEqual(612.5);
+    expect(core.getPageStructure(0).lines.map((l) => l.text)).toEqual(before.map((l) => l.text));
+    core.changeNote(notes[0], { contents: 'Why?', colorHex: '#8FD694' });
+    notes = core.getSummary().notes;
+    expect(notes[0]).toMatchObject({ contents: 'Why?', colorHex: '#8FD694' });
+    core.changeNote(notes[0], null);
+    expect(core.getSummary().notes.map((n) => n.contents)).toEqual(['Look here']);
+  });
+
+  it('keeps mark-up through a redaction elsewhere, and takes out the mark-up under one', () => {
+    const core = load(pdf(line(700, 'Secret') + line(600, 'Public')));
+    core.addMarkup('Highlight', [{ pageIndex: 0, line: 0, start: 0, end: 6 }], '#FFD54A');
+    core.addMarkup('Underline', [{ pageIndex: 0, line: 1, start: 0, end: 6 }], '#FFD54A');
+    core.applyEditsAndRedactions(find(core, 'Secret'), []);
+    expect(core.getSummary().notes.map((n) => n.type)).toEqual(['Underline']);
+  });
+
+  it("sets a replacement in the document's own font, though the file lists no letters for it", () => {
+    // Times, embedded and used by glyph number, as word processors do.
+    const doc = new mupdf.PDFDocument();
+    const times = new mupdf.Font('Times-Italic');
+    const hex = (t: string) => [...t].map((c) => times.encodeCharacter(c.codePointAt(0)!).toString(16).padStart(4, '0')).join('');
+    const fonts = doc.newDictionary();
+    fonts.put('T', doc.addFont(times));
+    const resources = doc.newDictionary();
+    resources.put('Font', fonts);
+    const content = `BT /T 14 Tf 60 700 Td <${hex('Old words here')}> Tj ET BT /T 14 Tf 60 650 Td <${hex('gnats')}> Tj ET`;
+    doc.insertPage(-1, doc.addPage([0, 0, 612, 792], 90, resources, content));
+    const core = load(new Uint8Array(doc.saveToBuffer('').asUint8Array()));
+    const old = core.getPageStructure(0).lines.find((l) => l.text.includes('Old'))!;
+    expect(core.missingLetters(0, old.rect, 'gold')).toBe('');
+    expect(core.missingLetters(0, old.rect, 'Q gold!')).toBe('Q!');
+
+    const edit = (text: string): TextEditItem => ({
+      id: 't', pageIndex: 0, kind: 'replace', original: true, originalRect: old.rect, rect: old.rect, text, font: 'TiRo', fontSize: old.fontSize, colorHex: '#000000'
+    });
+    const bytes = core.getBytes();
+    core.applyEditsAndRedactions([], [edit('sold gnats')]);
+    const now = core.getPageStructure(0).lines.find((l) => l.text.includes('sold'))!;
+    expect(now.text.trim()).toBe('sold gnats');
+    expect(now.fontName).toContain('Italic');
+    expect(now.origin[0]).toBeCloseTo(old.origin[0], 1);
+    expect(now.origin[1]).toBeCloseTo(old.origin[1], 1);
+    expect(now.angle).toBe(old.angle);
+    expect(core.extractPageText(0)).not.toContain('Old words');
+
+    // A letter it lacks: the look-alike keeps the slope.
+    core.loadBytes(bytes);
+    core.applyEditsAndRedactions([], [{ ...edit('Quiz!'), shift: [10, 0] }]);
+    const other = core.getPageStructure(0).lines.find((l) => l.text.includes('Quiz'))!;
+    expect(other.fontName).toMatch(/Italic/);
+    expect(other.origin[0]).toBeCloseTo(old.origin[0] + 10, 1);
+  });
+
+  it('draws a signature into the page where it was put, on a turned page too, and a scrub leaves it', () => {
+    const picture = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, 20, 10], true);
+    // Left half red, right half see-through.
+    const px = picture.getPixels();
+    for (let i = 0; i < 200; i++) if (i % 20 < 10) px.set([255, 0, 0, 255], i * 4);
+    const image = new Uint8Array(picture.asPNG());
+    for (const turn of [0, 1]) {
+      const core = load(pdf('0 1 0 rg 0 0 612 792 re f'));
+      if (turn) core.rotatePage(0, 90);
+      const { summary } = core.applyEditsAndRedactions([], [], DEFAULT_SANITIZE_OPTIONS, [
+        { id: 's', pageIndex: 0, rect: [100, 100, 200, 150], image, url: '' }
+      ]);
+      expect(summary.notes).toEqual([]);
+      expect(pixel(core, 125, 125).slice(0, 3)).toEqual([255, 0, 0]);
+      expect(pixel(core, 175, 125).slice(0, 3)).toEqual([0, 255, 0]);
+      expect(pixel(core, 95, 125).slice(0, 3)).toEqual([0, 255, 0]);
+    }
+  });
+
+  it('signs over a field that has a background, and leaves the rest of the form to be filled in', () => {
+    const doc = open(form());
+    const [who] = doc.loadPage(0).getWidgets();
+    const look = doc.newDictionary();
+    look.put('BG', [0, 1, 0]);
+    who.getObject().put('MK', look);
+    who.setTextValue('Ann');
+    who.update();
+    const core = load(new Uint8Array(doc.saveToBuffer('').asUint8Array()));
+    const picture = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, 4, 4], false);
+    picture.clear(0);
+    const image = new Uint8Array(picture.asPNG());
+    expect(pixel(core, 205, 82)).toEqual([0, 255, 0]);
+    const { summary } = core.applyEditsAndRedactions([], [], undefined, [{ id: 's', pageIndex: 0, rect: [200, 75, 220, 90], image, url: '' }]);
+    expect(pixel(core, 205, 82)).toEqual([0, 0, 0]);
+    expect(pixel(core, 180, 82)).toEqual([0, 255, 0]);
+    expect(summary.fields.map((f) => f.name)).toEqual(['code', 'city', 'who']);
+    core.fillField(0, summary.fields[0].index, 'code', '42');
+    expect(core.getSummary().fields[0].value).toBe('42');
+  });
+
+  it('opens a form whose buttons and boxes lack their usual parts, or that has no list of fields', () => {
+    const doc = open(form());
+    const bare = doc.addObject({ Rect: [300, 700, 320, 720], Ff: 1 << 15 });
+    for (const [key, name] of [['Type', 'Annot'], ['Subtype', 'Widget'], ['FT', 'Btn']]) bare.put(key, doc.newName(name));
+    bare.put('T', doc.newString('bare'));
+    doc.findPage(0).get('Annots').push(bare);
+    doc.getTrailer().get('Root').delete('AcroForm');
+    const core = load(new Uint8Array(doc.saveToBuffer('').asUint8Array()));
+    const fields = core.getSummary().fields;
+    expect(fields.map((f) => f.name)).toContain('bare');
+    core.fillField(0, fields[0].index, 'who', 'Ann');
+    expect(core.getSummary().fields[0].value).toBe('Ann');
+  });
+
+  it('deletes several pages at once, and none of what was on them stays', () => {
+    const core = new MuPdfCore(mupdf);
+    core.loadSampleDocument();
+    expect(() => core.deletePages([0, 1, 2])).toThrow(/at least one/);
+    const { summary, bytes } = core.deletePages([0, 2]);
+    expect(summary.pageCount).toBe(1);
+    expect(core.extractPageText(0)).toContain('Schedule A');
+    expect(raw(bytes)).not.toContain('Primary Claimant');
   });
 });

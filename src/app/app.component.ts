@@ -5,6 +5,8 @@ import { LogoComponent } from './ui/logo.component';
 import { ThemeService } from './ui/theme.service';
 import { ToastHostComponent } from './ui/toast-host.component';
 import { ToastService } from './ui/toast.service';
+import { NotesPanelComponent } from './editor/notes-panel.component';
+import { SignatureDialogComponent } from './editor/signature-dialog.component';
 import { MetadataPanelComponent } from './workspace/metadata-panel.component';
 import { PageOrganizerComponent } from './workspace/page-organizer.component';
 import { PageRailComponent } from './workspace/page-rail.component';
@@ -25,7 +27,9 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
     PdfCanvasComponent,
     SearchPanelComponent,
     MetadataPanelComponent,
+    NotesPanelComponent,
     QueuePanelComponent,
+    SignatureDialogComponent,
     ToastHostComponent
   ],
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -111,21 +115,21 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
                       <vl-icon name="ink_marker" [size]="18" />
                     </div>
                     <div>
-                      <h2 class="font-display text-sm font-semibold text-ink">Blackout and erase</h2>
+                      <h2 class="font-display text-sm font-semibold text-ink">Redact for good</h2>
                       <p class="mt-0.5 text-xs leading-5 text-ink-soft">
-                        Take out the text, drawing and image pixels underneath, and leave a labelled box or a clean gap.
+                        Take out text and image pixels, one place at a time or every phone number, ID or name at once.
                       </p>
                     </div>
                   </div>
 
                   <div class="vl-tile flex items-start gap-3 p-4">
                     <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-accent-soft text-accent">
-                      <vl-icon name="search" [size]="18" />
+                      <vl-icon name="ink_highlighter" [size]="18" />
                     </div>
                     <div>
-                      <h2 class="font-display text-sm font-semibold text-ink">Search and redact</h2>
+                      <h2 class="font-display text-sm font-semibold text-ink">Fill in and mark up</h2>
                       <p class="mt-0.5 text-xs leading-5 text-ink-soft">
-                        Find a phrase, a pattern, or emails, phone, ID and card numbers on every page, and mark them all at once.
+                        Complete forms, highlight, and comment. Other PDF readers can open and change what you add.
                       </p>
                     </div>
                   </div>
@@ -135,9 +139,9 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
                       <vl-icon name="text_fields" [size]="18" />
                     </div>
                     <div>
-                      <h2 class="font-display text-sm font-semibold text-ink">Edit text in place</h2>
+                      <h2 class="font-display text-sm font-semibold text-ink">Edit and sign</h2>
                       <p class="mt-0.5 text-xs leading-5 text-ink-soft">
-                        Click a line to replace its words, or click an empty spot to add new text.
+                        Click a line to change its words, in the document's own font where it can be. Add text, and sign.
                       </p>
                     </div>
                   </div>
@@ -188,7 +192,11 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
                     <vl-metadata-panel />
                   }
                   @default {
-                    <vl-queue-panel />
+                    @if (reviewing()) {
+                      <vl-notes-panel />
+                    } @else {
+                      <vl-queue-panel />
+                    }
                   }
                 }
               </aside>
@@ -230,6 +238,8 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
           <button type="button" class="vl-btn-danger" (click)="leaveDialog.close('discard')">Close and lose them</button>
         </footer>
       </dialog>
+
+      <vl-signature-dialog />
 
       <!-- A PDF that needs a password -->
       <dialog #passwordDialog class="vl-dialog" aria-labelledby="password-title" (close)="studio.locked.set(null); passwordBox.value = ''">
@@ -282,9 +292,15 @@ export class AppComponent {
   /** Reading needs no panel beside the page, unless something is staged or a check has just been made. */
   protected readonly inspecting = computed(() => {
     const tool = this.studio.activeTool();
-    if (tool === 'select') return this.studio.pendingCount() > 0 || this.studio.lastVerification() !== null;
-    return tool !== 'pages';
+    if (['blackout', 'erase', 'search', 'metadata'].includes(tool)) return true;
+    if (tool === 'pages') return false;
+    return this.reviewing() || this.studio.pendingCount() > 0 || this.studio.lastVerification() !== null;
   });
+
+  /** Marking up shows what mark-up there is. */
+  protected readonly reviewing = computed(
+    () => ['highlight', 'underline', 'strikeout', 'comment'].includes(this.studio.activeTool()) && this.studio.notes().length > 0
+  );
 
   constructor() {
     effect(() => {
@@ -405,7 +421,7 @@ export class AppComponent {
 
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'p') {
       event.preventDefault();
-      this.studio.printPdf();
+      void this.studio.printPdf();
       return;
     }
 
@@ -434,6 +450,12 @@ export class AppComponent {
       if (selRed) {
         event.preventDefault();
         this.studio.removeRedaction(selRed);
+        return;
+      }
+      const signature = this.studio.selectedSignatureId();
+      if (signature) {
+        event.preventDefault();
+        this.studio.removeSignature(signature);
         return;
       }
       const selTxt = this.studio.selectedTextEditId();

@@ -1,27 +1,59 @@
 import { ChangeDetectionStrategy, Component, computed, inject, output } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { BLACKOUT_COLORS, EXEMPTION_PRESETS, PdfFontFamily, ToolMode } from '../engine/pdf-models';
+import { BLACKOUT_COLORS, EXEMPTION_PRESETS, MARKUP_COLORS, PdfFontFamily, ToolMode } from '../engine/pdf-models';
 import { PdfStudioService } from '../engine/pdf-worker.service';
 import { IconComponent, IconName } from '../ui/icon/icon.component';
 import { LogoComponent } from '../ui/logo.component';
 import { ThemeService } from '../ui/theme.service';
 
-interface RibbonTool {
+interface Tool {
   id: ToolMode;
   label: string;
   icon: IconName;
   hint: string;
+}
+
+interface ToolGroup extends Tool {
+  tools: Tool[];
   dangerTone?: boolean;
 }
 
-const RIBBON_TOOLS: RibbonTool[] = [
-  { id: 'select', label: 'Read', icon: 'menu_book', hint: 'Read, select and copy text, and follow links' },
-  { id: 'blackout', label: 'Blackout', icon: 'ink_marker', hint: 'Remove what is underneath and leave a solid box', dangerTone: true },
-  { id: 'erase', label: 'Erase', icon: 'ink_eraser', hint: 'Remove what is underneath and leave no box', dangerTone: true },
-  { id: 'text', label: 'Edit text', icon: 'text_fields', hint: 'Click text to replace it, or an empty spot to add some' },
-  { id: 'search', label: 'Search', icon: 'person_search', hint: 'Find text or personal details and mark them all' },
-  { id: 'pages', label: 'Pages', icon: 'grid_view', hint: 'Reorder, rotate, merge or delete pages' },
-  { id: 'metadata', label: 'Metadata', icon: 'policy', hint: 'See and scrub the file\'s hidden data' }
+const GROUPS: ToolGroup[] = [
+  { id: 'select', label: 'Read', icon: 'menu_book', hint: 'Read, copy text, follow links and fill in forms', tools: [] },
+  {
+    id: 'highlight',
+    label: 'Mark up',
+    icon: 'ink_highlighter',
+    hint: 'Highlight, underline, strike out and comment',
+    tools: [
+      { id: 'highlight', label: 'Highlight', icon: 'ink_highlighter', hint: 'Drag over the words to highlight' },
+      { id: 'underline', label: 'Underline', icon: 'format_underlined', hint: 'Drag over the words to underline' },
+      { id: 'strikeout', label: 'Strike out', icon: 'strikethrough_s', hint: 'Drag over the words to strike out' },
+      { id: 'comment', label: 'Comment', icon: 'comment', hint: 'Click where the comment should go' }
+    ]
+  },
+  {
+    id: 'text',
+    label: 'Edit',
+    icon: 'edit',
+    hint: 'Change text, add text and sign',
+    tools: [
+      { id: 'text', label: 'Text', icon: 'text_fields', hint: 'Click a line to edit it, or an empty spot to add text' },
+      { id: 'sign', label: 'Sign', icon: 'signature', hint: 'Click where your signature should go' }
+    ]
+  },
+  {
+    id: 'blackout',
+    label: 'Redact',
+    icon: 'ink_marker',
+    hint: 'Remove text and pictures for good',
+    dangerTone: true,
+    tools: [
+      { id: 'blackout', label: 'Blackout', icon: 'ink_marker', hint: 'Drag over text or images, to remove them and leave a box' },
+      { id: 'erase', label: 'Erase', icon: 'ink_eraser', hint: 'Drag over text or images, to remove them and leave no box' },
+      { id: 'search', label: 'Search', icon: 'person_search', hint: 'Find text or personal details, and mark them all' }
+    ]
+  }
 ];
 
 const THEME_ICONS = { system: 'brightness_auto', light: 'light_mode', dark: 'dark_mode' } as const;
@@ -80,32 +112,20 @@ const THEME_LABELS = { system: 'Theme: as the device', light: 'Theme: light', da
         <!-- Center: Minimalistic Segmented Ribbon (shown when a PDF is open) -->
         @if (studio.hasDocument()) {
           <nav class="vl-ribbon max-w-full overflow-x-auto" aria-label="Editor tools">
-            @for (tool of tools; track tool.id) {
+            @for (group of groups; track group.id) {
               <button
                 type="button"
-                [id]="'tool-' + tool.id"
-                class="vl-ribbon-item whitespace-nowrap px-2.5 py-1 text-[0.8125rem]"
-                [class.vl-ribbon-item--active]="studio.activeTool() === tool.id && !tool.dangerTone"
-                [class.vl-ribbon-item--danger-active]="studio.activeTool() === tool.id && tool.dangerTone"
-                (click)="studio.setTool(tool.id)"
-                [title]="tool.hint"
-                [attr.aria-label]="tool.label"
-                [attr.aria-pressed]="studio.activeTool() === tool.id"
+                [id]="'tool-' + group.id"
+                class="vl-ribbon-item whitespace-nowrap px-3 py-1 text-[0.8125rem]"
+                [class.vl-ribbon-item--active]="group === current() && !group.dangerTone"
+                [class.vl-ribbon-item--danger-active]="group === current() && group.dangerTone"
+                (click)="choose(group)"
+                [title]="group.hint"
+                [attr.aria-label]="group.label"
+                [attr.aria-pressed]="group === current()"
               >
-                <vl-icon [name]="tool.icon" [size]="16" />
-                <!-- With Apply beside it the row is full: only the tool in use keeps its name on a narrower screen. -->
-                <span
-                  class="hidden"
-                  [class]="studio.pendingCount() > 0 && studio.activeTool() !== tool.id ? 'min-[1400px]:inline' : 'sm:inline'"
-                  >{{ tool.label }}</span
-                >
-                @if (tool.id === 'metadata' && studio.metadataIssueCount() > 0) {
-                  <span
-                    class="ml-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-warn-soft px-1 text-[0.6875rem] font-bold text-warn"
-                  >
-                    {{ studio.metadataIssueCount() }}
-                  </span>
-                }
+                <vl-icon [name]="group.icon" [size]="16" />
+                <span class="hidden sm:inline">{{ group.label }}</span>
               </button>
             }
           </nav>
@@ -156,10 +176,11 @@ const THEME_LABELS = { system: 'Theme: as the device', light: 'Theme: light', da
               <button
                 type="button"
                 id="btn-apply-burn"
-                class="vl-btn-danger py-1.5 text-xs sm:text-sm"
+                class="py-1.5 text-xs sm:text-sm"
+                [class]="studio.redactions().length > 0 ? 'vl-btn-danger' : 'vl-btn-primary'"
                 [disabled]="studio.busy()"
                 (click)="studio.applyPendingChanges()"
-                title="Remove everything staged from the file for good"
+                [title]="studio.redactions().length > 0 ? 'Remove everything marked from the file for good' : 'Draw everything staged into the page'"
               >
                 <vl-icon name="done_all" [size]="16" />
                 <span>Apply</span>
@@ -204,13 +225,79 @@ const THEME_LABELS = { system: 'Theme: as the device', light: 'Theme: light', da
         </div>
       </div>
 
-      <!-- Contextual micro-bar: only shown for tools with inline options -->
-      @if (studio.hasDocument() && (studio.activeTool() === 'blackout' || studio.activeTool() === 'erase' || studio.activeTool() === 'text')) {
+      <!-- What the tool in hand can do, and how it is set -->
+      @if (studio.hasDocument() && current()?.tools?.length) {
         <div
-          class="mx-auto flex flex-wrap items-center justify-center gap-3 rounded-full bg-surface/90 px-4 py-1 text-xs text-ink-soft shadow-sm"
+          class="mx-auto flex max-w-full flex-wrap items-center justify-center gap-x-3 gap-y-1.5 rounded-3xl bg-surface/90 px-2.5 py-1 text-xs text-ink-soft shadow-sm"
         >
+          <div class="flex items-center gap-0.5" role="group" [attr.aria-label]="current()!.label">
+            @for (tool of current()!.tools; track tool.id) {
+              <button
+                type="button"
+                [id]="'sub-' + tool.id"
+                class="vl-ribbon-item whitespace-nowrap px-2.5 py-1 text-xs"
+                [class]="
+                  studio.activeTool() === tool.id
+                    ? current()!.dangerTone
+                      ? 'bg-danger-soft font-semibold text-danger'
+                      : 'bg-accent-soft font-semibold text-accent'
+                    : ''
+                "
+                (click)="studio.setTool(tool.id)"
+                [title]="tool.hint"
+                [attr.aria-pressed]="studio.activeTool() === tool.id"
+              >
+                <vl-icon class="hidden sm:block" [name]="tool.icon" [size]="14" />
+                {{ tool.label }}
+              </button>
+            }
+          </div>
+
+          @if (current()!.id === 'highlight') {
+            <span class="hidden h-3.5 w-px bg-line sm:block"></span>
+            <div class="flex items-center gap-1.5">
+              @for (swatch of markupColors; track swatch.hex) {
+                <button
+                  type="button"
+                  class="h-4 w-4 rounded-full border border-line"
+                  [style.background]="swatch.hex"
+                  [class.ring-2]="studio.markupColor() === swatch.hex"
+                  [class.ring-accent]="studio.markupColor() === swatch.hex"
+                  [class.ring-offset-1]="studio.markupColor() === swatch.hex"
+                  (click)="studio.markupColor.set(swatch.hex)"
+                  [title]="swatch.name"
+                  [attr.aria-label]="swatch.name"
+                  [attr.aria-pressed]="studio.markupColor() === swatch.hex"
+                ></button>
+              }
+            </div>
+            @if (studio.activeTool() !== 'comment' && studio.textSelection().length > 0) {
+              <!-- For words selected by finger or keyboard, or before this tool was chosen -->
+              <button
+                type="button"
+                id="btn-mark-selection"
+                class="vl-btn-primary px-3 py-1 text-xs"
+                (pointerdown)="$event.preventDefault()"
+                (click)="studio.markUpSelection()"
+              >
+                Mark selected words
+              </button>
+            }
+          }
+
+          @if (studio.activeTool() === 'sign') {
+            <span class="h-3.5 w-px bg-line"></span>
+            @if (studio.signature(); as ink) {
+              <img [src]="ink.url" alt="Your signature" class="h-6 max-w-24 rounded bg-white object-contain px-1" />
+              <button type="button" class="vl-btn py-1 text-xs" (click)="studio.signing.set(true)">Change</button>
+            } @else {
+              <button type="button" id="btn-new-signature" class="vl-btn-primary py-1 text-xs" (click)="studio.signing.set(true)">
+                Make a signature
+              </button>
+            }
+          }
+
           @if (studio.activeTool() === 'blackout') {
-            <span class="font-semibold text-danger">Blackout</span>
             <span class="h-3.5 w-px bg-line"></span>
             <div class="flex items-center gap-1.5">
               <span class="text-ink-faint">Fill</span>
@@ -241,17 +328,9 @@ const THEME_LABELS = { system: 'Theme: as the device', light: 'Theme: light', da
                 }
               </select>
             </label>
-            <span class="hidden text-ink-faint md:inline">Drag over text or images</span>
-          }
-
-          @if (studio.activeTool() === 'erase') {
-            <span class="font-semibold text-danger">Erase</span>
-            <span class="h-3.5 w-px bg-line"></span>
-            <span>Drag over text or images. What was there goes, with no box left behind.</span>
           }
 
           @if (studio.activeTool() === 'text') {
-            <span class="font-semibold text-accent">Edit text</span>
             <span class="h-3.5 w-px bg-line"></span>
             <label class="flex items-center gap-1.5">
               <span class="text-ink-faint">Font</span>
@@ -285,8 +364,8 @@ const THEME_LABELS = { system: 'Theme: as the device', light: 'Theme: light', da
                 (ngModelChange)="studio.activeTextColor.set($event)"
               />
             </label>
-            <span class="hidden text-ink-faint md:inline">Click a line to edit it, or an empty spot to add text</span>
           }
+          <span class="hidden pr-1.5 text-ink-faint lg:inline">{{ currentTool()?.hint }}</span>
         </div>
       }
     </header>
@@ -302,9 +381,23 @@ export class RibbonBarComponent {
   protected readonly themeIcon = computed<IconName>(() => THEME_ICONS[this.theme.mode()]);
   protected readonly themeLabel = computed(() => THEME_LABELS[this.theme.mode()]);
 
-  protected readonly tools = RIBBON_TOOLS;
+  protected readonly groups = GROUPS;
+  protected readonly markupColors = MARKUP_COLORS;
+  protected readonly current = computed(
+    () => GROUPS.find((g) => g.id === this.studio.activeTool() || g.tools.some((t) => t.id === this.studio.activeTool())) ?? null
+  );
+  protected readonly currentTool = computed(() => this.current()?.tools.find((t) => t.id === this.studio.activeTool()));
+  /** The tool last used in each group, which choosing the group brings back. */
+  private readonly last = new Map<ToolGroup, ToolMode>();
+
   protected readonly blackoutColors = BLACKOUT_COLORS;
   protected readonly exemptionPresets = EXEMPTION_PRESETS;
+
+  protected choose(group: ToolGroup): void {
+    const before = this.current();
+    if (before) this.last.set(before, this.studio.activeTool());
+    if (before !== group) this.studio.setTool(this.last.get(group) ?? group.id);
+  }
 
   protected setFont(font: string): void {
     if (font === 'Helv' || font === 'TiRo' || font === 'Cour') {

@@ -2,6 +2,9 @@ import type * as MuPdfNamespace from 'mupdf';
 import {
   DEFAULT_SANITIZE_OPTIONS,
   DocumentSummary,
+  FormField,
+  MarkupKind,
+  PageNote,
   PageImageBlock,
   PageInfo,
   PageStructure,
@@ -14,7 +17,9 @@ import {
   RedactionMark,
   SanitizeOptions,
   SearchMatch,
+  SignatureItem,
   TextEditItem,
+  TextSpan,
   VerificationReport,
   hexToRgbUnit,
   rgbUnitToHex
@@ -276,6 +281,7 @@ export class MuPdfCore {
       pages,
       metadata: this.inspectMetadata(),
       outline: this.readOutline(),
+      ...this.readNotesAndFields(),
       byteLength: this.currentBytes.byteLength
     };
   }
@@ -328,6 +334,207 @@ export class MuPdfCore {
       const target = this.placeOf(link);
       return target ? [{ rect, href: null, target }] : [];
     });
+  }
+
+  private readNotesAndFields(): { notes: PageNote[]; fields: FormField[] } {
+    const doc = this.requireDoc();
+    const notes: PageNote[] = [];
+    const fields: FormField[] = [];
+    for (let pageIndex = 0; pageIndex < doc.countPages(); pageIndex++) {
+      const page = doc.loadPage(pageIndex);
+      page.getAnnotations().forEach((annot, index) => {
+        const type = annot.getType();
+        if (['Link', 'Popup', 'Widget', 'Redact'].includes(type)) return;
+        const rect = normalizeRect(annot.getBounds() as PdfRect);
+        const color = annot.getColor();
+        notes.push({
+          pageIndex,
+          index,
+          type,
+          rect,
+          areas: annot.hasQuadPoints() ? annot.getQuadPoints().map(boundsOfQuad) : [rect],
+          contents: annot.getContents(),
+          colorHex: color.length === 1 || color.length === 3 ? rgbUnitToHex(color as number[]) : '#FFD54A'
+        });
+      });
+      page.getWidgets().forEach((widget, index) => {
+        const kind = widget.isText() ? 'text' : widget.isCheckbox() ? 'checkbox' : widget.isRadioButton() ? 'radio' : widget.isChoice() ? 'choice' : null;
+        if (!kind || widget.isReadOnly()) return;
+        const names = kind === 'choice' ? widget.getOptions() : [];
+        const values = kind === 'choice' ? widget.getOptions(true) : [];
+        const state = nameOf(widget.getObject().get('AS'));
+        const label = widget.getLabel() || widget.getName();
+        fields.push({
+          pageIndex,
+          index,
+          name: widget.getName(),
+          // The buttons of a set share its name, so each is told apart by what it stands for.
+          label: kind === 'radio' ? `${label}: ${onState(widget.getObject())}` : label,
+          kind,
+          rect: normalizeRect(widget.getBounds() as PdfRect),
+          value: widget.getValue(),
+          checked: state !== '' && state !== 'Off',
+          multiline: widget.isMultiline(),
+          password: widget.isPassword(),
+          maxLength: widget.getMaxLen(),
+          options: names.map((name, i) => ({ label: name, value: values[i] ?? name }))
+        });
+      });
+    }
+    return { notes, fields };
+  }
+
+  // --- Filling in and marking up: written to the file at once, as standard fields and annotations ---
+
+  fillField(pageIndex: number, index: number, name: string, value: string | boolean): EngineState {
+    return this.edit((doc) => {
+      const widget = doc.loadPage(pageIndex).getWidgets()[index];
+      if (!widget || widget.getName() !== name) throw new Error('That field has changed. Try again.');
+      const set = (w: MuPdfNamespace.PDFWidget) => {
+        if (w.isText()) {
+          const max = w.getMaxLen();
+          w.setTextValue(max > 0 ? String(value).slice(0, max) : String(value));
+        } else if (w.isChoice()) {
+          w.setChoiceValue(String(value));
+          const label = w.getOptions()[w.getOptions(true).indexOf(String(value))];
+          if (w.getFieldType() !== 'combobox' || !label || label === value) return;
+          // It is drawn as the choice reads, and kept as the code that stands for it.
+          const owner = fieldWith(w.getObject(), 'V');
+          const code = owner.get('V');
+          w.setChoiceValue(label);
+          w.update();
+          owner.put('V', code);
+        }
+      };
+      if (typeof value === 'boolean') {
+        const state = nameOf(widget.getObject().get('AS'));
+        if ((state !== '' && state !== 'Off') !== value) widget.toggle();
+      } else {
+        set(widget);
+      }
+      // One field can stand on several pages, and some programs make several fields by one name: all show the same.
+      for (let p = 0; p < doc.countPages(); p++) {
+        const page = doc.loadPage(p);
+        const twins = page.getWidgets().filter((w) => w.getName() === name);
+        if (twins.length === 0) continue;
+        if (typeof value === 'string') twins.filter((w) => w.getValue() !== widget.getValue()).forEach(set);
+        page.update();
+      }
+      // The copy of the form that some programs keep in a second format would still show the old values.
+      const form = entry(doc.getTrailer(), 'Root', 'AcroForm');
+      if (form.isDictionary()) form.delete('XFA');
+    });
+  }
+
+  /** Highlights, underlines or strikes out words: one annotation on each page they are on. */
+  addMarkup(kind: MarkupKind, spans: TextSpan[], colorHex: string): EngineState {
+    return this.edit((doc) => {
+      for (const pageIndex of new Set(spans.map((s) => s.pageIndex))) {
+        const page = doc.loadPage(pageIndex);
+        const { lines } = this.walkPageStructure(page, pageIndex);
+        const quads = spans
+          .filter((s) => s.pageIndex === pageIndex && lines[s.line])
+          .flatMap((s) => {
+            const line = lines[s.line];
+            const letters = line.chars.slice(s.start, s.end);
+            while (letters.length > 0 && !letters[0].ch.trim()) letters.shift();
+            while (letters.length > 0 && !letters[letters.length - 1].ch.trim()) letters.pop();
+            return letters.length > 0 ? [quadOf(unionRects(letters.map((c) => c.rect)), runOf(line).angle)] : [];
+          });
+        if (quads.length === 0) continue;
+        const annot = page.createAnnotation(kind);
+        annot.setQuadPoints(quads);
+        annot.setColor(hexToRgbUnit(colorHex));
+        annot.update();
+      }
+    });
+  }
+
+  addComment(pageIndex: number, at: [number, number], contents: string, colorHex: string): EngineState {
+    return this.edit((doc) => {
+      const page = doc.loadPage(pageIndex);
+      const [, , width, height] = page.getBounds();
+      const x = Math.max(0, Math.min(width - NOTE_SIZE, at[0]));
+      const y = Math.max(0, Math.min(height - NOTE_SIZE, at[1]));
+      const annot = page.createAnnotation('Text');
+      annot.setRect([x, y, x + NOTE_SIZE, y + NOTE_SIZE]);
+      annot.setIcon('Comment');
+      annot.setColor(hexToRgbUnit(colorHex));
+      annot.setContents(contents);
+      annot.update();
+    });
+  }
+
+  /** Changes a note's words or colour, or, given nothing to change, deletes it. */
+  changeNote(note: Pick<PageNote, 'pageIndex' | 'index' | 'type'>, change: { contents?: string; colorHex?: string } | null): EngineState {
+    return this.edit((doc) => {
+      const page = doc.loadPage(note.pageIndex);
+      const annot = page.getAnnotations()[note.index];
+      if (!annot || annot.getType() !== note.type) throw new Error('That note has changed. Try again.');
+      if (!change) {
+        page.deleteAnnotation(annot);
+        return;
+      }
+      if (change.contents !== undefined) {
+        annot.setContents(change.contents);
+        // A formatted copy of the old words.
+        annot.getObject().delete('RC');
+      }
+      if (change.colorHex !== undefined) annot.setColor(hexToRgbUnit(change.colorHex));
+      annot.update();
+    });
+  }
+
+  private edit(change: (doc: MuPdfNamespace.PDFDocument) => void): EngineState {
+    return this.atomically(() => {
+      const doc = this.requireDoc();
+      change(doc);
+      const bytes = this.commitAndReload(doc);
+      return { summary: this.getSummary(), bytes };
+    });
+  }
+
+  /** The letters of a text that the font used in this part of the page does not have. All of them if it cannot be reused. */
+  missingLetters(pageIndex: number, area: PdfRect, text: string): string {
+    const glyphs = this.fontIn(this.requireDoc().loadPage(pageIndex), normalizeRect(area));
+    const letters = [...new Set(text)].filter((ch) => ch.trim());
+    return letters.filter((ch) => !glyphs?.of.has(ch)).join('');
+  }
+
+  /**
+   * The font most of an area's letters are set in, with the glyph of every letter it is seen to draw on the page.
+   * PDFs carry only the letters they use, usually without a list of which is which, so that is learnt from the page.
+   */
+  private fontIn(page: MuPdfNamespace.PDFPage, area: PdfRect): FontGlyphs | null {
+    const fonts = new Map<number, FontGlyphs & { inArea: number }>();
+    const device = new this.mupdf.Device({
+      fillText: (text, ctm) =>
+        text.walk({
+          showGlyph: (font, trm, glyph, unicode) => {
+            const key = font.pointer as unknown as number;
+            const found = fonts.get(key) ?? { font, of: new Map<string, number>(), inArea: 0 };
+            fonts.set(key, found);
+            if (glyph < 0 || unicode <= 32) return;
+            found.of.set(String.fromCodePoint(unicode), glyph);
+            const [x, y] = [trm[4] * ctm[0] + trm[5] * ctm[2] + ctm[4], trm[4] * ctm[1] + trm[5] * ctm[3] + ctm[5]];
+            if (x >= area[0] && x <= area[2] && y >= area[1] && y <= area[3]) found.inArea++;
+          }
+        })
+    });
+    page.runPageContents(device, this.mupdf.Matrix.identity);
+    device.close();
+    const best = [...fonts.values()].sort((a, b) => b.inArea - a.inArea)[0];
+    return best && best.inArea > 0 && this.canEmbed(best.font) ? best : null;
+  }
+
+  /** Whether a font can be put back in a file to be used by glyph number: TrueType and CFF can, older kinds cannot. */
+  private canEmbed(font: MuPdfNamespace.Font): boolean {
+    try {
+      const about = new this.mupdf.PDFDocument().addFont(font).get('DescendantFonts').get(0).get('FontDescriptor');
+      return !about.get('FontFile2').isNull() || !about.get('FontFile3').isNull();
+    } catch {
+      return false;
+    }
   }
 
   getPageStructure(pageIndex: number): PageStructure {
@@ -442,13 +649,15 @@ export class MuPdfCore {
   applyEditsAndRedactions(
     redactions: RedactionMark[],
     textEdits: TextEditItem[],
-    sanitize?: SanitizeOptions
+    sanitize?: SanitizeOptions,
+    signatures: SignatureItem[] = []
   ): { summary: DocumentSummary; bytes: Uint8Array; verification: VerificationReport } {
     return this.atomically(() => {
       const pageCount = this.requireDoc().countPages();
       const onPage = (item: { pageIndex: number }) => item.pageIndex >= 0 && item.pageIndex < pageCount;
       const marks = redactions.filter(onPage);
       const edits = textEdits.filter(onPage).map((e) => this.onOldLine(e));
+      const signed = signatures.filter(onPage);
       const terms = new Set(marks.flatMap((m) => (m.matchedText?.trim() ? [m.matchedText.trim()] : [])));
 
       this.stripContent(this.requireDoc(), marks, edits, terms);
@@ -457,26 +666,56 @@ export class MuPdfCore {
       const leaks = this.findLeaks(marks);
 
       // Opened afresh, as the check above left pages loaded with their comments.
-      this.drawOverlays(this.mupdf.Document.openDocument(this.currentBytes, 'application/pdf').asPDF()!, marks, edits);
+      this.drawOverlays(this.mupdf.Document.openDocument(this.currentBytes, 'application/pdf').asPDF()!, marks, edits, signed);
       const bytes = this.commitAndReload(this.requireDoc());
       const verification = this.report(marks, terms, leaks, sanitize);
       return { summary: this.getSummary(), bytes, verification };
     });
   }
 
-  /** Sets a replacement on the line its old words stood on. */
-  private onOldLine(edit: TextEditItem): TextEditItem {
+  /** Sets a replacement on the line its old words stood on, and in their font if it can be. */
+  private onOldLine(edit: TextEditItem): PlacedEdit {
     if (edit.kind !== 'replace' || !edit.originalRect) return edit;
     const area = normalizeRect(edit.originalRect);
-    const { lines } = this.walkPageStructure(this.requireDoc().loadPage(edit.pageIndex), edit.pageIndex);
-    const old = lines.flatMap((l) => l.chars).filter((c) => c.ch.trim().length > 0 && rectCenterInside(c.rect, area));
-    // Words set at an angle have no one line to stand on: the box stays where it was put.
-    if (old.length === 0 || old.some((c) => Math.abs(c.origin[1] - old[0].origin[1]) > 1)) return edit;
-    const [x, y] = old[0].origin;
+    const page = this.requireDoc().loadPage(edit.pageIndex);
+    const { lines } = this.walkPageStructure(page, edit.pageIndex);
+    const inArea = (c: CharEntry) => c.ch.trim().length > 0 && rectCenterInside(c.rect, area);
+    const old = lines.flatMap((l) => l.chars).filter(inArea);
+    const line = lines.find((l) => l.chars.some(inArea));
+    if (!line) return edit;
+    const [dx, dy] = edit.shift ?? [0, 0];
+    const x = old[0].origin[0] + dx;
+    const y = old[0].origin[1] + dy;
+    const { angle } = runOf(line);
+    const setting = edit.original ? this.settingFor(edit, line.fontName, this.fontIn(page, area), [x, y], angle, page.getBounds()[2]) : undefined;
+    // Otherwise it goes in a level box, which words set at an angle have no one line to stand on.
+    if (setting || old.some((c) => Math.abs(c.origin[1] - old[0].origin[1]) > 1)) return { ...edit, setting };
     // MuPDF sets the first line of a text box 0.8 of the size below its top, in all three fonts.
     const top = y - edit.fontSize * 0.8;
     const rect = normalizeRect(edit.rect);
     return { ...edit, rect: [x, top, x + rect[2] - rect[0], top + rect[3] - rect[1]] };
+  }
+
+  /** How to set an edit's words letter by letter: in the document's own font, else in a look-alike of its weight and slope. */
+  private settingFor(
+    edit: TextEditItem,
+    fontName: string,
+    own: FontGlyphs | null,
+    origin: [number, number],
+    angle: number,
+    pageWidth: number
+  ): Setting | undefined {
+    const letters = [...new Set(edit.text)].filter((ch) => ch.trim());
+    const alike = new this.mupdf.Font(lookAlike(edit.font, fontName));
+    const alikeGlyphs = new Map(letters.map((ch) => [ch, alike.encodeCharacter(ch.codePointAt(0)!)] as const).filter(([, g]) => g > 0));
+    for (const glyphs of [own, { font: alike, of: alikeGlyphs }]) {
+      if (!glyphs || letters.some((ch) => !glyphs.of.has(ch))) continue;
+      const longest = Math.max(...edit.text.split('\n').map((l) => widthOf(glyphs, l))) * edit.fontSize;
+      // Too long for the page: a box, which wraps, is better than words that run off it.
+      if (angle === 0 && origin[0] + longest > pageWidth) return undefined;
+      return { glyphs, origin, angle };
+    }
+    return undefined;
   }
 
   /** Removes what is under every mark, and the old words of replaced lines. Adds the words it removed to `terms`. */
@@ -546,10 +785,21 @@ export class MuPdfCore {
   }
 
   /** Draws the boxes, their labels and the new text, and bakes them into the pages. */
-  private drawOverlays(doc: MuPdfNamespace.PDFDocument, marks: RedactionMark[], edits: TextEditItem[]): void {
+  private drawOverlays(doc: MuPdfNamespace.PDFDocument, marks: RedactionMark[], edits: PlacedEdit[], signatures: SignatureItem[]): void {
     this.doc = doc;
     const boxes = marks.filter((m) => m.mode === 'blackout');
-    const texts = edits.filter((e) => e.text.trim());
+    const texts = edits.filter((e) => e.text.trim() && !e.setting);
+    const set = edits.filter((e) => e.text.trim() && e.setting);
+    fixFieldsUnder(doc, [...set, ...texts, ...signatures]);
+    for (const pageIndex of new Set([...set, ...signatures].map((x) => x.pageIndex))) {
+      drawOnPage(
+        this.mupdf,
+        doc,
+        pageIndex,
+        set.filter((e) => e.pageIndex === pageIndex),
+        signatures.filter((s) => s.pageIndex === pageIndex)
+      );
+    }
     if (boxes.length === 0 && texts.length === 0) return;
 
     // bake() flattens every annotation in the file, so the document's own comments are set aside meanwhile.
@@ -632,18 +882,20 @@ export class MuPdfCore {
     });
   }
 
-  deletePage(pageIndex: number): { summary: DocumentSummary; bytes: Uint8Array } {
+  deletePages(pageIndices: number[]): EngineState {
     const doc = this.requireDoc();
     return this.atomically(() => {
-      if (doc.countPages() <= 1) {
-        throw new Error('Cannot delete the only remaining page.');
+      const going = [...new Set(pageIndices)].filter((p) => p >= 0 && p < doc.countPages()).sort((a, b) => b - a);
+      if (doc.countPages() <= going.length) {
+        throw new Error('A PDF must keep at least one page.');
       }
-      const removed = doc.findPage(pageIndex);
-      purgeAlternateText(doc, new Set([pageIndex]));
-      doc.deletePage(pageIndex);
+      purgeAlternateText(doc, new Set(going));
+      const removedPages = going.map((p) => doc.findPage(p));
+      going.forEach((p) => doc.deletePage(p));
       // Bookmarks or accessibility tags can still point at the page, which would keep all of it in the file.
-      const stillUsed = Array.from({ length: doc.countPages() }, (_, i) => doc.findPage(i).asIndirect()).includes(removed.asIndirect());
-      if (!stillUsed) {
+      const kept = new Set(Array.from({ length: doc.countPages() }, (_, i) => doc.findPage(i).asIndirect()));
+      for (const removed of removedPages) {
+        if (kept.has(removed.asIndirect())) continue;
         for (const key of ['Contents', 'Resources', 'Annots', 'Thumb', 'Metadata', 'PieceInfo', 'AA', 'B', 'AF']) removed.delete(key);
       }
       const bytes = this.commitAndReload(doc);
@@ -1023,6 +1275,168 @@ export class MuPdfCore {
   }
 }
 
+type EngineState = { summary: DocumentSummary; bytes: Uint8Array };
+
+interface FontGlyphs {
+  font: MuPdfNamespace.Font;
+  /** The glyph that draws each letter. */
+  of: Map<string, number>;
+}
+
+/** Words to be set letter by letter, from a point along a line. */
+interface Setting {
+  glyphs: FontGlyphs;
+  origin: [number, number];
+  angle: number;
+}
+
+type PlacedEdit = TextEditItem & { setting?: Setting };
+
+const NOTE_SIZE = 20;
+const LEADING = 1.2;
+
+/** A standard font of the same kind, weight and slope as the document's own. */
+function lookAlike(family: TextEditItem['font'], fontName: string): string {
+  const bold = /bold|black|heavy|semi|demi/i.test(fontName);
+  const slanted = /ital|obli/i.test(fontName);
+  if (family === 'TiRo') return `Times-${bold ? (slanted ? 'BoldItalic' : 'Bold') : slanted ? 'Italic' : 'Roman'}`;
+  const style = `${bold ? 'Bold' : ''}${slanted ? 'Oblique' : ''}`;
+  return `${family === 'Cour' ? 'Courier' : 'Helvetica'}${style && `-${style}`}`;
+}
+
+/** Width at one point. A space is a quarter of an em if the font has none to copy. */
+function widthOf({ font, of }: FontGlyphs, text: string): number {
+  let width = 0;
+  for (const ch of text) width += of.has(ch) ? font.advanceGlyph(of.get(ch)!, 0) : 0.25;
+  return width;
+}
+
+/** Draws words and signatures into a page's own content, whichever way the page is turned. */
+function drawOnPage(
+  mupdf: MuPdfModule,
+  doc: MuPdfNamespace.PDFDocument,
+  pageIndex: number,
+  edits: PlacedEdit[],
+  signatures: SignatureItem[]
+): void {
+  const page = doc.loadPage(pageIndex);
+  const obj = page.getObject();
+  // The page may share its resources with others, so it gets its own copy to add to.
+  const copy = (from: MuPdfNamespace.PDFObject) => {
+    const to = doc.newDictionary();
+    if (from.isDictionary()) from.forEach((value, key) => to.put(key, value));
+    return to;
+  };
+  const resources = copy(obj.getInheritable('Resources'));
+  const fonts = copy(resources.get('Font'));
+  const images = copy(resources.get('XObject'));
+  const n = (v: number) => v.toFixed(4);
+  // Drawn as the page is seen: points down from its top left corner.
+  const ops = [`q ${mupdf.Matrix.invert(page.getTransform()).map((v) => v.toFixed(6)).join(' ')} cm`];
+
+  edits.forEach((edit, i) => {
+    const { glyphs, origin, angle } = edit.setting!;
+    const name = `VellumF${pageIndex}x${i}x${doc.countObjects()}`;
+    fonts.put(name, embed(doc, glyphs));
+    const [cos, sin] = [Math.cos((angle * Math.PI) / 180), Math.sin((angle * Math.PI) / 180)];
+    ops.push(`BT ${hexToRgbUnit(edit.colorHex).map(n).join(' ')} rg /${name} ${n(edit.fontSize)} Tf`);
+    edit.text.split('\n').forEach((line, row) => {
+      let along = 0;
+      const down = row * edit.fontSize * LEADING;
+      // Word by word, since the font may have no space.
+      for (const word of line.split(/(\s+)/)) {
+        if (word.trim()) {
+          const x = origin[0] + along * cos - down * sin;
+          const y = origin[1] + along * sin + down * cos;
+          const codes = [...word].map((ch) => glyphs.of.get(ch)!.toString(16).padStart(4, '0')).join('');
+          ops.push(`${[cos, sin, sin, -cos, x, y].map(n).join(' ')} Tm <${codes}> Tj`);
+        }
+        along += widthOf(glyphs, word) * edit.fontSize;
+      }
+    });
+    ops.push('ET');
+  });
+
+  signatures.forEach((signature, i) => {
+    const name = `VellumS${pageIndex}x${i}x${doc.countObjects()}`;
+    images.put(name, doc.addImage(new mupdf.Image(signature.image)));
+    const [x0, y0, x1, y1] = normalizeRect(signature.rect);
+    ops.push(`q ${n(x1 - x0)} 0 0 ${n(y0 - y1)} ${n(x0)} ${n(y1)} cm /${name} Do Q`);
+  });
+  ops.push('Q');
+
+  resources.put('Font', fonts);
+  resources.put('XObject', images);
+  obj.put('Resources', resources);
+  // What was there is fenced off, so that nothing it left set changes what is added.
+  const contents = doc.newArray();
+  contents.push(doc.addStream('q\n', {}));
+  const old = obj.get('Contents');
+  (old.isArray() ? listOf(old) : [old]).forEach((stream) => {
+    if (stream.isStream()) contents.push(stream);
+  });
+  contents.push(doc.addStream(`\nQ\n${ops.join('\n')}\n`, {}));
+  obj.put('Contents', contents);
+}
+
+/** Puts a font in the file to be used by glyph number, with a list of its letters so that they can be searched and copied. */
+function embed(doc: MuPdfNamespace.PDFDocument, glyphs: FontGlyphs): MuPdfNamespace.PDFObject {
+  const font = doc.addFont(glyphs.font);
+  const utf16 = (text: string) => Array.from({ length: text.length }, (_, i) => text.charCodeAt(i).toString(16).padStart(4, '0')).join('');
+  const pairs = [...glyphs.of].map(([ch, glyph]) => `<${glyph.toString(16).padStart(4, '0')}> <${utf16(ch)}>`);
+  const blocks: string[] = [];
+  // No more than a hundred in a block, by the format's rules.
+  for (let i = 0; i < pairs.length; i += 100) {
+    const block = pairs.slice(i, i + 100);
+    blocks.push(`${block.length} beginbfchar\n${block.join('\n')}\nendbfchar`);
+  }
+  const map =
+    '/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /Vellum def /CMapType 2 def\n' +
+    `1 begincodespacerange <0000> <ffff> endcodespacerange\n${blocks.join('\n')}\nendcmap end end`;
+  font.put('ToUnicode', doc.addStream(map, {}));
+  return font;
+}
+
+/** What is at the end of a path, or null: MuPDF fails if asked for something inside what is not there. */
+function entry(from: MuPdfNamespace.PDFObject, ...path: string[]): MuPdfNamespace.PDFObject {
+  let at = from;
+  for (const key of path) {
+    if (!at.isDictionary()) return at;
+    at = at.get(key);
+  }
+  return at;
+}
+
+/** The part of a field that holds an entry: the box on the page, or a parent it shares with others. */
+function fieldWith(widget: MuPdfNamespace.PDFObject, key: string): MuPdfNamespace.PDFObject {
+  let owner = widget;
+  while (owner.get(key).isNull() && !owner.get('Parent').isNull()) owner = owner.get('Parent');
+  return owner;
+}
+
+function onState(widget: MuPdfNamespace.PDFObject): string {
+  let state = '';
+  const looks = entry(widget, 'AP', 'N');
+  if (looks.isDictionary()) {
+    looks.forEach((_value, key) => {
+      if (key !== 'Off') state = String(key);
+    });
+  }
+  return state;
+}
+
+function boundsOfQuad(q: MuPdfNamespace.Quad): PdfRect {
+  return [Math.min(q[0], q[2], q[4], q[6]), Math.min(q[1], q[3], q[5], q[7]), Math.max(q[0], q[2], q[4], q[6]), Math.max(q[1], q[3], q[5], q[7])];
+}
+
+/** A box's corners in the order its words are read: top left, top right, bottom left, bottom right. */
+function quadOf([x0, y0, x1, y1]: PdfRect, angle: number): MuPdfNamespace.Quad {
+  if (angle > 45 && angle <= 135) return [x1, y0, x1, y1, x0, y0, x0, y1];
+  if (angle < -45 && angle >= -135) return [x0, y1, x0, y0, x1, y1, x1, y0];
+  if (Math.abs(angle) > 135) return [x1, y1, x0, y1, x1, y0, x0, y0];
+  return [x0, y0, x1, y0, x0, y1, x1, y1];
+}
+
 const BASE_FONTS: Record<TextEditItem['font'], string> = { Helv: 'Helvetica', TiRo: 'Times-Roman', Cour: 'Courier' };
 
 /** The file needs a password, or the one given was wrong. The app asks for one. */
@@ -1119,6 +1533,54 @@ function setAnnots(doc: MuPdfNamespace.PDFDocument, page: MuPdfNamespace.PDFObje
   const list = doc.newArray();
   annots.forEach((a) => list.push(a));
   page.put('Annots', list);
+}
+
+/**
+ * Form fields are drawn over the page, so one with a background would hide what is put there. Those are fixed into the
+ * page as they look now, and can no longer be filled in. The rest of the form is left as it is.
+ */
+function fixFieldsUnder(doc: MuPdfNamespace.PDFDocument, drawn: { pageIndex: number; rect: PdfRect }[]): void {
+  const covered = new Map<number, MuPdfNamespace.PDFObject[]>();
+  for (const pageIndex of new Set(drawn.map((d) => d.pageIndex))) {
+    const rects = drawn.filter((d) => d.pageIndex === pageIndex).map((d) => normalizeRect(d.rect));
+    const widgets = doc
+      .loadPage(pageIndex)
+      .getWidgets()
+      .filter((w) => {
+        const [x0, y0, x1, y1] = normalizeRect(w.getBounds() as PdfRect);
+        const background = entry(w.getObject(), 'MK', 'BG');
+        const hides = background.isArray() && background.length > 0;
+        return hides && rects.some((r) => r[0] < x1 && r[2] > x0 && r[1] < y1 && r[3] > y0);
+      })
+      .map((w) => w.getObject());
+    if (widgets.length > 0) covered.set(pageIndex, widgets);
+  }
+  if (covered.size === 0) return;
+
+  const gone = new Set([...covered.values()].flat().filter((w) => w.isIndirect()).map((w) => w.asIndirect()));
+  const stays = (obj: MuPdfNamespace.PDFObject) => !obj.isIndirect() || !gone.has(obj.asIndirect());
+  const listWithout = (list: MuPdfNamespace.PDFObject) => {
+    const kept = doc.newArray();
+    listOf(list).filter(stays).forEach((x) => kept.push(x));
+    return kept;
+  };
+  const root = doc.getTrailer().get('Root');
+  const form = root.get('AcroForm');
+  const fields = listWithout(entry(form, 'Fields'));
+  // bake() flattens every field in the file, so the others are set aside meanwhile.
+  const pages = Array.from({ length: doc.countPages() }, (_, i) => doc.findPage(i));
+  const others = pages.map((page) => listOf(page.get('Annots')).filter(stays));
+  pages.forEach((page, i) => setAnnots(doc, page, covered.get(i) ?? []));
+  doc.bake(false, true);
+  pages.forEach((page, i) => setAnnots(doc, page, others[i]));
+  for (const widget of [...covered.values()].flat()) {
+    const parent = widget.get('Parent');
+    if (parent.isDictionary() && parent.get('Kids').isArray()) parent.put('Kids', listWithout(parent.get('Kids')));
+  }
+  if (form.isDictionary()) {
+    form.put('Fields', fields);
+    root.put('AcroForm', form);
+  }
 }
 
 /** Takes form fields off a page and out of the form, emptying them in case something else still points at them. */

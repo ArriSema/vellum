@@ -6,11 +6,15 @@ A PDF reader, editor and redaction tool that runs entirely in the browser, built
 
 - **Read.** Pages scroll in one column, at the window's width, a whole page, or any zoom (Ctrl and the wheel, or a pinch on a trackpad). Text can be selected and copied, links followed, and the document's bookmarks used as a table of contents. Find (Ctrl+F) steps through matches; Search, below, marks them.
 - **Keys.** Page Up and Down, Space, Home, End and the up and down arrows scroll; left and right turn a page; Ctrl with +, - or 0 zooms; F3 goes to the next match; Ctrl+P prints; Ctrl+A selects the page being read.
+- **Fill in forms.** While reading, type in a form's fields, tick its boxes and choose from its lists.
+- **Mark up.** Highlight, underline or strike out words, and add comments. They are saved as standard PDF annotations, which other readers can show and change, and carry no name.
 - **Password-protected PDFs** open with their password.
 - **Blackout and Erase.** Both remove what is underneath, not only cover it: letters, touched line drawings and image pixels, comments, links and form fields under the mark, and the second copy of the words that tagged PDFs keep for screen readers. Blackout then draws a box, with a label if wanted; Erase leaves none.
 - **Search and redact.** Exact, case-sensitive and regular expression search over every page, and ready-made patterns for emails, phone numbers, SA ID and SSN, card numbers, account codes and IBANs, and amounts. A phrase is found across a line break too.
-- **Edit text.** Click a line to replace it, or an empty spot to add text. A replacement's box grows to hold all of it.
-- **Pages.** Reorder, rotate, duplicate, insert blank, download one, merge another PDF, delete.
+- **Edit text.** Click a line to replace it, or an empty spot to add text. A replacement is set in the document's own font, at the same size and on the same line, if that font has the letters.
+- **Sign.** Draw a signature or use a picture of one, with the paper taken out from behind it. It is never saved, and is forgotten when the window is closed.
+- **Move what is staged.** Marks, text and signatures can be dragged, or moved with the arrow keys, until they are applied. Marks and signatures can be resized. Matches found by Search stay on their letters.
+- **Pages.** Drag to reorder, rotate, duplicate, insert blank, merge another PDF. Select several to move, download or delete together.
 - **Metadata.** See and edit the document's details, and scrub them with XMP, comments, form fields (flattened, so what they show stays), bookmarks, attachments and scripts.
 - **A check after every redaction.** The stripped file is saved and reopened before any box is drawn, and each marked region is read again for text. The finished file's hidden data (details, bookmarks, comments, fields, tags) is then searched for the redacted words. Export stops the first time if either finds something. The panel shows the file's SHA-256.
 
@@ -19,6 +23,10 @@ A PDF reader, editor and redaction tool that runs entirely in the browser, built
 - **Search reads text, not pictures.** Words in a scan or a photo are not found: draw over them. A regular expression, and so each ready-made pattern, looks within one line at a time.
 - **The check reads text, not pictures.** Image pixels under a mark are removed, but the check does not look at them.
 - **A drawn region takes everything it touches.** A letter or line drawing that is only partly inside goes whole, such as a table's border or a cell's shading. Marks made by Search take only the matched letters, but the same rule for drawings.
+- **The document's own font may lack a letter.** A PDF carries only the letters it uses, and Vellum knows those it can see on the page. If one is missing, or the font is of a kind that cannot be reused, the words are set in a standard font of the same weight and slope, and Vellum says so first. Text does not flow: a longer line does not push the next one down.
+- **Form fields and mark-up change the file at once**, with undo. Redactions, text and signatures wait to be applied. Scrubbing happens only when there is something to redact, and deletes highlights and comments with the rest.
+- **Forms that calculate do not.** Scripts in a form are not run, so totals must be typed in.
+- **A signature here is a picture**, not a digital certificate. Changing a PDF that has a digital signature makes that signature invalid, as it should. Signing or typing over a field that has a coloured background fixes that field as it is.
 - **Redacted pages lose their picture descriptions**, since those can repeat redacted words.
 - **Undo keeps the earlier versions in memory** until the document is closed. They are never part of the exported file.
 - **An unlocked PDF is exported unlocked.** Vellum does not put the password back.

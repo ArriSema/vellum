@@ -1,6 +1,18 @@
 export type PdfRect = [number, number, number, number]; // [x0, y0, x1, y1] in MuPDF display space (top-left origin, points)
 
-export type ToolMode = 'select' | 'blackout' | 'erase' | 'text' | 'search' | 'pages' | 'metadata';
+export type ToolMode =
+  | 'select'
+  | 'highlight'
+  | 'underline'
+  | 'strikeout'
+  | 'comment'
+  | 'text'
+  | 'sign'
+  | 'blackout'
+  | 'erase'
+  | 'search'
+  | 'pages'
+  | 'metadata';
 
 export type RedactionMode = 'blackout' | 'erase';
 
@@ -84,6 +96,59 @@ export interface TextEditItem {
   font: PdfFontFamily;
   fontSize: number;
   colorHex: string;
+  /** Set in the document's own font if that has the letters; `font` is the look-alike used if not. */
+  original?: boolean;
+  /** How far a replacement has been moved from where the old words stood. */
+  shift?: [number, number];
+}
+
+/** A signature waiting to be drawn into the page. */
+export interface SignatureItem {
+  id: string;
+  pageIndex: number;
+  rect: PdfRect;
+  /** A PNG, with nothing behind the ink. */
+  image: Uint8Array;
+  url: string;
+}
+
+export type MarkupKind = 'Highlight' | 'Underline' | 'StrikeOut';
+
+/** Letters of a line, by the line's place in the page's list of lines. */
+export interface TextSpan {
+  pageIndex: number;
+  line: number;
+  start: number;
+  end: number;
+}
+
+/** An annotation in the file: a highlight, a comment, or whatever another program put there. */
+export interface PageNote {
+  pageIndex: number;
+  /** Its place among the page's annotations. */
+  index: number;
+  type: string;
+  rect: PdfRect;
+  /** The parts of the page it covers, for a highlight over several lines. */
+  areas: PdfRect[];
+  contents: string;
+  colorHex: string;
+}
+
+export interface FormField {
+  pageIndex: number;
+  /** Its place among the page's fields. */
+  index: number;
+  name: string;
+  label: string;
+  kind: 'text' | 'checkbox' | 'radio' | 'choice';
+  rect: PdfRect;
+  value: string;
+  checked: boolean;
+  multiline: boolean;
+  password: boolean;
+  maxLength: number;
+  options: { value: string; label: string }[];
 }
 
 export interface SearchMatch {
@@ -143,6 +208,8 @@ export interface DocumentSummary {
   pages: PageInfo[];
   metadata: PdfMetadata;
   outline: OutlineEntry[];
+  notes: PageNote[];
+  fields: FormField[];
   byteLength: number;
 }
 
@@ -206,6 +273,13 @@ export const BLACKOUT_COLORS = [
   { name: 'Crimson', hex: '#B3261E' }
 ] as const;
 
+export const MARKUP_COLORS = [
+  { name: 'Yellow', hex: '#FFD54A' },
+  { name: 'Green', hex: '#8FD694' },
+  { name: 'Blue', hex: '#8EBBF0' },
+  { name: 'Red', hex: '#E5675E' }
+] as const;
+
 export const EXEMPTION_PRESETS = ['', 'REDACTED', 'CONFIDENTIAL', 'POPIA', 'PRIVILEGED', 'PII'] as const;
 
 export const DEFAULT_SANITIZE_OPTIONS: SanitizeOptions = {
@@ -262,4 +336,7 @@ export interface TextDraft {
   font: PdfFontFamily;
   fontSize: number;
   colorHex: string;
+  original?: boolean;
+  /** What the document's own font lacks of the new words. */
+  missing?: string;
 }

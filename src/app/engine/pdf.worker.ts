@@ -1,7 +1,17 @@
 /// <reference lib="webworker" />
 
 import { MuPdfCore, MuPdfModule, PasswordError } from './mupdf-core';
-import type { PdfMetadata, RedactionMark, SanitizeOptions, TextEditItem } from './pdf-models';
+import type {
+  MarkupKind,
+  PageNote,
+  PdfMetadata,
+  PdfRect,
+  RedactionMark,
+  SanitizeOptions,
+  SignatureItem,
+  TextEditItem,
+  TextSpan
+} from './pdf-models';
 
 type WorkerCommand =
   | { type: 'init' }
@@ -10,10 +20,15 @@ type WorkerCommand =
   | { type: 'renderPage'; pageIndex: number; scale: number }
   | { type: 'getPageStructure'; pageIndex: number }
   | { type: 'search'; query: string; regex: boolean; caseSensitive: boolean; fromPage: number; toPage: number }
-  | { type: 'applyEdits'; redactions: RedactionMark[]; textEdits: TextEditItem[]; sanitize?: SanitizeOptions }
+  | { type: 'applyEdits'; redactions: RedactionMark[]; textEdits: TextEditItem[]; signatures: SignatureItem[]; sanitize?: SanitizeOptions }
+  | { type: 'fillField'; pageIndex: number; index: number; name: string; value: string | boolean }
+  | { type: 'addMarkup'; kind: MarkupKind; spans: TextSpan[]; colorHex: string }
+  | { type: 'addComment'; pageIndex: number; at: [number, number]; contents: string; colorHex: string }
+  | { type: 'changeNote'; note: Pick<PageNote, 'pageIndex' | 'index' | 'type'>; change: { contents?: string; colorHex?: string } | null }
+  | { type: 'missingLetters'; pageIndex: number; area: PdfRect; text: string }
   | { type: 'rotatePage'; pageIndex: number; deltaDegrees: 90 | -90 }
   | { type: 'reorderPages'; newOrder: number[] }
-  | { type: 'deletePage'; pageIndex: number }
+  | { type: 'deletePages'; pageIndices: number[] }
   | { type: 'duplicatePage'; pageIndex: number }
   | { type: 'insertBlankPage'; afterIndex: number }
   | { type: 'mergePdf'; otherBytes: Uint8Array; insertAt?: number }
@@ -89,19 +104,34 @@ addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
         );
         break;
       case 'applyEdits': {
-        const applied = core.applyEditsAndRedactions(command.redactions, command.textEdits, command.sanitize);
+        const applied = core.applyEditsAndRedactions(command.redactions, command.textEdits, command.sanitize, command.signatures);
         applied.verification.sha256 = await sha256Hex(applied.bytes);
         result = applied;
         break;
       }
+      case 'fillField':
+        result = core.fillField(command.pageIndex, command.index, command.name, command.value);
+        break;
+      case 'addMarkup':
+        result = core.addMarkup(command.kind, command.spans, command.colorHex);
+        break;
+      case 'addComment':
+        result = core.addComment(command.pageIndex, command.at, command.contents, command.colorHex);
+        break;
+      case 'changeNote':
+        result = core.changeNote(command.note, command.change);
+        break;
+      case 'missingLetters':
+        result = core.missingLetters(command.pageIndex, command.area, command.text);
+        break;
       case 'rotatePage':
         result = core.rotatePage(command.pageIndex, command.deltaDegrees);
         break;
       case 'reorderPages':
         result = core.reorderPages(command.newOrder);
         break;
-      case 'deletePage':
-        result = core.deletePage(command.pageIndex);
+      case 'deletePages':
+        result = core.deletePages(command.pageIndices);
         break;
       case 'duplicatePage':
         result = core.duplicatePage(command.pageIndex);

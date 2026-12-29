@@ -317,3 +317,59 @@
 .vl-text-layer--selecting .vl-text-end {
   top: 0;
 }
+
+/* A form field: a tint that says it can be filled in, until it is typed in. */
+.vl-field {
+  @apply block h-full w-full rounded-sm border-0 bg-accent/10 px-0.5 py-0 text-transparent outline-none transition-colors hover:bg-accent/20;
+  font-family: Helvetica, Arial, sans-serif;
+  caret-color: #0f172a;
+  /* Goes back only once the page behind has been drawn again. */
+  transition-delay: 0.4s;
+}
+.vl-field:focus,
+.vl-field--ahead {
+  transition-delay: 0s;
+}
+.vl-field:focus-visible {
+  box-shadow: 0 0 0 2px rgb(var(--vl-accent));
+}
+input.vl-field:focus,
+textarea.vl-field:focus,
+select.vl-field:focus-visible,
+.vl-field--ahead {
+  background: #fff;
+  color: #0f172a;
+}
+
+/* Something staged that can be dragged, and the corners it is resized by. */
+.vl-movable {
+  cursor: move;
+  touch-action: none;
+}
+.vl-handle {
+  position: absolute;
+  z-index: 10;
+  width: 12px;
+  height: 12px;
+  border-radius: 9999px;
+  border: 2px solid #fff;
+  background: rgb(var(--vl-accent));
+  box-shadow: 0 1px 3px rgb(0 0 0 / 0.4);
+}
+.vl-handle::after {
+  content: '';
+  position: absolute;
+  inset: -8px;
+}
+.vl-handle--nw { left: -6px; top: -6px; cursor: nwse-resize; }
+.vl-handle--ne { right: -6px; top: -6px; cursor: nesw-resize; }
+.vl-handle--sw { left: -6px; bottom: -6px; cursor: nesw-resize; }
+.vl-handle--se { right: -6px; bottom: -6px; cursor: nwse-resize; }
+
+.cdk-drag-preview {
+  opacity: 0.92;
+  box-shadow: var(--vl-shadow-8);
+}
+.cdk-drag-placeholder {
+  opacity: 0.35;
+}

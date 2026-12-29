@@ -17,7 +17,7 @@ import { PagePlace } from '../engine/pdf-models';
 import { PdfStudioService } from '../engine/pdf-worker.service';
 import { FindBarComponent } from '../reader/find-bar.component';
 import { PageLayout, layOutPages, pageAt } from '../reader/page-layout';
-import { steadySelection } from '../reader/text-layer';
+import { selectedSpans, steadySelection } from '../reader/text-layer';
 import { IconComponent } from '../ui/icon/icon.component';
 import { PageViewComponent } from './page-view.component';
 
@@ -177,12 +177,28 @@ export class PdfCanvasComponent {
       const observer = new ResizeObserver(() => this.viewport.set({ width: el.clientWidth, height: el.clientHeight }));
       observer.observe(el);
       const stopSteadying = steadySelection(el);
-      const onSelection = () => this.selected.set(selectedPages(el));
+      const onSelection = () => {
+        this.selected.set(selectedPages(el));
+        this.studio.textSelection.set(selectedSpans(el));
+      };
       document.addEventListener('selectionchange', onSelection);
+      // With a mouse or pen, words are marked as soon as they are let go. A finger first adjusts the selection's handles.
+      const onRelease = (event: PointerEvent) => {
+        if (event.pointerType === 'touch' || !dragged) return;
+        dragged = false;
+        window.setTimeout(() => {
+          this.studio.textSelection.set(selectedSpans(el));
+          void this.studio.markUpSelection();
+        });
+      };
+      let dragged = false;
+      el.addEventListener('pointerdown', (event) => (dragged = !!(event.target as Element).closest('.vl-text-layer')));
+      document.addEventListener('pointerup', onRelease);
       destroyed.onDestroy(() => {
         observer.disconnect();
         stopSteadying();
         document.removeEventListener('selectionchange', onSelection);
+        document.removeEventListener('pointerup', onRelease);
       });
       el.focus({ preventScroll: true });
     });
@@ -205,6 +221,7 @@ export class PdfCanvasComponent {
       this.studio.layoutVersion();
       this.studio.activeTool();
       this.studio.textDraft.set(null);
+      this.studio.noteDraft.set(null);
     });
 
     // Once the column has its new size, goes where it was asked to, or keeps its place.
@@ -322,6 +339,13 @@ export class PdfCanvasComponent {
       else if (event.key === '0') this.studio.fit.set('auto');
       else if (event.key.toLowerCase() === 'a') this.selectPageText();
       else return;
+      event.preventDefault();
+      return;
+    }
+
+    const arrows: Record<string, [number, number]> = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+    const step = arrows[event.key];
+    if (step && this.studio.nudge(step[0] * (event.shiftKey ? 10 : 1), step[1] * (event.shiftKey ? 10 : 1))) {
       event.preventDefault();
       return;
     }

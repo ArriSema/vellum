@@ -1,6 +1,7 @@
 import { ChangeDetectionStrategy, Component, ElementRef, computed, effect, inject, input, signal, viewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import {
+  MARKUP_COLORS,
   PageInfo,
   PageLink,
   PageStructure,
@@ -9,22 +10,30 @@ import {
   PdfRect,
   RedactionMark,
   SearchMatch,
-  TextEditItem
+  SignatureItem,
+  TextEditItem,
+  ToolMode
 } from '../engine/pdf-models';
 import { PdfStudioService } from '../engine/pdf-worker.service';
 import { PageImageComponent } from '../reader/page-image.component';
+import { FormFieldComponent } from '../editor/form-field.component';
 import { PageLoader } from '../reader/page-loader.service';
+import { moved, resized } from '../editor/rects';
 import { fillTextLayer } from '../reader/text-layer';
 import { IconComponent } from '../ui/icon/icon.component';
 
 /** The most pixels a page is drawn with: past this a closer look costs memory and shows nothing more. */
 const MAX_PIXELS = 16e6;
 
+type Corner = 'nw' | 'ne' | 'sw' | 'se';
+
+const MARKUP_TOOLS: ToolMode[] = ['highlight', 'underline', 'strikeout', 'comment'];
+
 /** One page: its picture, its words and links, and whatever is staged on it. */
 @Component({
   selector: 'vl-page-view',
   standalone: true,
-  imports: [FormsModule, IconComponent, PageImageComponent],
+  imports: [FormFieldComponent, FormsModule, IconComponent, PageImageComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   host: {
     class: 'absolute block bg-white shadow-lg ring-1 ring-line/70',
@@ -32,13 +41,13 @@ const MAX_PIXELS = 16e6;
     '[attr.aria-label]': "'Page ' + (page().index + 1)",
     '[attr.data-page]': 'page().index',
     '[class.select-none]': '!wordsSelectable()',
-    '[class.cursor-crosshair]': 'drawing()',
+    '[class.cursor-crosshair]': "drawing() || studio.activeTool() === 'comment' || studio.activeTool() === 'sign'",
     '[class.cursor-text]': "studio.activeTool() === 'text'",
     '[style.touch-action]': "drawing() ? 'pinch-zoom' : null",
     '(pointerdown)': 'onStagePointerDown($event)',
     '(pointermove)': 'onStagePointerMove($event)',
     '(pointerup)': 'onStagePointerUp($event)',
-    '(pointercancel)': 'cancelDrag()',
+    '(pointercancel)': 'cancelDrag(); held = null; live.set(null)',
     '(click)': 'onStageClick($event)'
   },
   template: `
@@ -57,7 +66,9 @@ const MAX_PIXELS = 16e6;
         [style.height.px]="page().height"
         [style.transform]="'scale(' + studio.zoom() + ')'"
       ></div>
+    }
 
+    @if (studio.activeTool() === 'select') {
       @for (link of structure()?.links ?? []; track $index) {
         @if (link.href) {
           <a
@@ -85,6 +96,16 @@ const MAX_PIXELS = 16e6;
             (click)="follow(link)"
           ></button>
         }
+      }
+
+      @for (field of fields(); track field.index) {
+        <vl-form-field
+          [field]="field"
+          [style.left.%]="toLeftPct(field.rect)"
+          [style.top.%]="toTopPct(field.rect)"
+          [style.width.%]="toWidthPct(field.rect)"
+          [style.height.%]="toHeightPct(field.rect)"
+        />
       }
     }
 
@@ -160,14 +181,25 @@ const MAX_PIXELS = 16e6;
         "
         [class.ring-2]="studio.selectedRedactionId() === mark.id"
         [class.ring-accent]="studio.selectedRedactionId() === mark.id"
-        [style.left.%]="toLeftPct(mark.rect)"
-        [style.top.%]="toTopPct(mark.rect)"
-        [style.width.%]="toWidthPct(mark.rect)"
-        [style.height.%]="toHeightPct(mark.rect)"
+        [class.vl-movable]="!mark.textRects?.length"
+        [attr.data-staged]="mark.id"
+        [style.left.%]="toLeftPct(now(mark))"
+        [style.top.%]="toTopPct(now(mark))"
+        [style.width.%]="toWidthPct(now(mark))"
+        [style.height.%]="toHeightPct(now(mark))"
         [style.background-color]="mark.mode === 'blackout' && mark.colorHex !== '#000000' ? mark.colorHex : null"
-        (pointerdown)="$event.stopPropagation()"
-        (click)="studio.selectedRedactionId.set(mark.id)"
+        (pointerdown)="grab($event, 'mark', mark)"
+        (click)="$event.stopPropagation()"
       >
+        @if (studio.selectedRedactionId() === mark.id && !mark.textRects?.length) {
+        @for (corner of corners; track corner) {
+          <span
+            class="vl-handle"
+            [class]="'vl-handle--' + corner"
+            (pointerdown)="grab($event, 'mark', mark, corner)"
+          ></span>
+        }
+        }
         @if (mark.mode === 'blackout' && mark.label) {
           <span class="truncate px-1 font-sans text-[0.6875rem] font-bold uppercase tracking-wider text-white drop-shadow">
             {{ mark.label }}
@@ -209,11 +241,13 @@ const MAX_PIXELS = 16e6;
         class="group absolute rounded border border-dashed border-accent bg-white/95 px-1 py-0.5 shadow-sm"
         [class.ring-2]="studio.selectedTextEditId() === edit.id"
         [class.ring-accent]="studio.selectedTextEditId() === edit.id"
-        [style.left.%]="toLeftPct(edit.rect)"
-        [style.top.%]="toTopPct(edit.rect)"
-        [style.min-width.%]="toWidthPct(edit.rect)"
-        [style.min-height.%]="toHeightPct(edit.rect)"
-        (pointerdown)="$event.stopPropagation()"
+        [class.vl-movable]="true"
+        [attr.data-staged]="edit.id"
+        [style.left.%]="toLeftPct(now(edit))"
+        [style.top.%]="toTopPct(now(edit))"
+        [style.min-width.%]="toWidthPct(now(edit))"
+        [style.min-height.%]="toHeightPct(now(edit))"
+        (pointerdown)="grab($event, 'text', edit)"
         (click)="openExistingTextEdit(edit, $event)"
       >
         <span
@@ -236,6 +270,42 @@ const MAX_PIXELS = 16e6;
       </div>
     }
 
+    <!-- Signatures waiting to be drawn in -->
+    @for (item of signatures(); track item.id) {
+      <div
+        class="vl-movable group absolute rounded border border-dashed border-accent"
+        [class.ring-2]="studio.selectedSignatureId() === item.id"
+        [class.ring-accent]="studio.selectedSignatureId() === item.id"
+        [attr.data-staged]="item.id"
+        [style.left.%]="toLeftPct(now(item))"
+        [style.top.%]="toTopPct(now(item))"
+        [style.width.%]="toWidthPct(now(item))"
+        [style.height.%]="toHeightPct(now(item))"
+        (pointerdown)="grab($event, 'signature', item)"
+        (click)="$event.stopPropagation()"
+      >
+        <img [src]="item.url" alt="Signature" class="pointer-events-none h-full w-full" draggable="false" />
+        <button
+          type="button"
+          class="absolute -top-8 right-0 hidden h-6 w-6 items-center justify-center rounded-full border border-line bg-surface text-ink-soft shadow-md hover:text-danger group-hover:flex"
+          [class.!flex]="studio.selectedSignatureId() === item.id"
+          (click)="studio.removeSignature(item.id)"
+          aria-label="Remove signature"
+        >
+          <vl-icon name="close" [size]="14" />
+        </button>
+        @if (studio.selectedSignatureId() === item.id) {
+        @for (corner of corners; track corner) {
+          <span
+            class="vl-handle"
+            [class]="'vl-handle--' + corner"
+            (pointerdown)="grab($event, 'signature', item, corner)"
+          ></span>
+        }
+        }
+      </div>
+    }
+
     <!-- Active live drag rectangle -->
     @if (dragRect(); as dr) {
       <div
@@ -250,6 +320,66 @@ const MAX_PIXELS = 16e6;
         [style.width.%]="toWidthPct(dr)"
         [style.height.%]="toHeightPct(dr)"
       ></div>
+    }
+
+    <!-- A comment, being read or written -->
+    @if (note(); as note) {
+      <form
+        class="absolute z-30 w-72 max-w-[92%] rounded-2xl border border-line bg-surface p-3 shadow-xl"
+        [style.left.%]="Math.min(55, Math.max(2, toLeftPct(note.rect)))"
+        [style.top.%]="Math.min(75, toTopPct(note.rect) + toHeightPct(note.rect) + 1)"
+        (pointerdown)="$event.stopPropagation()"
+        (click)="$event.stopPropagation()"
+        (submit)="$event.preventDefault(); studio.saveNote(note)"
+        (keydown.escape)="$event.stopPropagation(); studio.noteDraft.set(null)"
+      >
+        <div class="mb-2 flex items-center justify-between">
+          <span class="vl-eyebrow text-accent">Comment</span>
+          <button type="button" class="vl-icon-btn h-6 w-6" (click)="studio.noteDraft.set(null)" aria-label="Close">
+            <vl-icon name="close" [size]="16" />
+          </button>
+        </div>
+        <textarea
+          #noteBox
+          id="note-text"
+          rows="3"
+          class="vl-input mb-2 resize-none text-sm"
+          placeholder="Write a comment"
+          aria-label="Comment"
+          [value]="note.contents"
+          (input)="changeNote({ contents: noteBox.value })"
+          (keydown.meta.enter)="studio.saveNote(note)"
+          (keydown.control.enter)="studio.saveNote(note)"
+        ></textarea>
+        <div class="flex items-center gap-1.5">
+          @for (color of colors; track color.hex) {
+            <button
+              type="button"
+              class="h-5 w-5 rounded-full border border-line"
+              [style.background]="color.hex"
+              [class.ring-2]="note.colorHex === color.hex"
+              [class.ring-accent]="note.colorHex === color.hex"
+              (click)="changeNote({ colorHex: color.hex })"
+              [attr.aria-label]="color.name"
+              [attr.aria-pressed]="note.colorHex === color.hex"
+              [title]="color.name"
+            ></button>
+          }
+          <span class="flex-1"></span>
+          @if (note.index !== undefined) {
+            <button
+              type="button"
+              class="vl-icon-btn h-7 w-7 hover:text-danger"
+              (click)="studio.deleteNote({ pageIndex: note.pageIndex, index: note.index, type: note.type })"
+              aria-label="Delete"
+              title="Delete"
+            >
+              <vl-icon name="delete" [size]="16" />
+            </button>
+          }
+          <button type="submit" class="vl-btn-primary py-1 text-xs">Save</button>
+        </div>
+      </form>
     }
 
     <!-- Inline floating Text Editor popover -->
@@ -284,18 +414,24 @@ const MAX_PIXELS = 16e6;
         <div class="mb-3 flex items-center gap-2 text-xs">
           <select
             class="rounded-full border border-line bg-canvas px-2 py-1 text-xs text-ink"
-            [ngModel]="draft.font"
+            aria-label="Font"
+            [ngModel]="draft.original ? 'Original' : draft.font"
             (ngModelChange)="updateDraftFont($event)"
           >
+            @if (draft.kind === 'replace') {
+              <option value="Original">Document's own</option>
+            }
             <option value="Helv">Helvetica</option>
             <option value="TiRo">Times</option>
             <option value="Cour">Courier</option>
           </select>
           <input
             type="number"
-            min="6"
-            max="72"
-            class="w-14 rounded-full border border-line bg-canvas px-2 py-1 text-center text-xs text-ink"
+            min="4"
+            max="144"
+            step="any"
+            aria-label="Size"
+            class="w-16 rounded-full border border-line bg-canvas px-2 py-1 text-center text-xs text-ink"
             [ngModel]="draft.fontSize"
             (ngModelChange)="updateDraftSize(+$event || 12)"
           />
@@ -306,6 +442,12 @@ const MAX_PIXELS = 16e6;
             (ngModelChange)="updateDraftColor($event)"
           />
         </div>
+
+        @if (draft.original && draft.missing) {
+          <p class="mb-3 text-xs leading-5 text-ink-soft" role="status">
+            {{ lacking(draft.missing) }} A look-alike will be used.
+          </p>
+        }
 
         <div class="flex items-center justify-end gap-1.5">
           <button type="button" class="vl-btn py-1 text-xs" (click)="studio.textDraft.set(null)">Cancel</button>
@@ -336,14 +478,29 @@ export class PageViewComponent {
   protected readonly dragRect = signal<PdfRect | null>(null);
 
   protected readonly drawing = computed(() => this.studio.activeTool() === 'blackout' || this.studio.activeTool() === 'erase');
-  protected readonly wordsSelectable = computed(() => !this.drawing() && this.studio.activeTool() !== 'text');
-  protected readonly matchesStageable = computed(() => !this.studio.findOpen() && this.studio.activeTool() !== 'select');
+  protected readonly wordsSelectable = computed(() => !this.drawing() && !['text', 'sign', 'comment'].includes(this.studio.activeTool()));
+  protected readonly matchesStageable = computed(() => !this.studio.findOpen() && (this.drawing() || this.studio.activeTool() === 'search'));
   protected readonly draft = computed(() => {
     const draft = this.studio.textDraft();
     return draft?.pageIndex === this.page().index ? draft : null;
   });
   protected readonly marks = computed(() => this.studio.redactions().filter((x) => x.pageIndex === this.page().index));
   protected readonly edits = computed(() => this.studio.textEdits().filter((x) => x.pageIndex === this.page().index));
+  protected readonly signatures = computed(() => this.studio.signatures().filter((x) => x.pageIndex === this.page().index));
+  protected readonly fields = computed(() => this.studio.fields().filter((x) => x.pageIndex === this.page().index));
+  protected readonly note = computed(() => {
+    const note = this.studio.noteDraft();
+    return note?.pageIndex === this.page().index ? note : null;
+  });
+  protected readonly colors = MARKUP_COLORS;
+  protected readonly corners = ['nw', 'ne', 'sw', 'se'] as const;
+
+  /** Something staged that the pointer has hold of, and where it would be put if let go now. */
+  protected held: { kind: 'mark' | 'text' | 'signature'; id: string; rect: PdfRect; from: [number, number]; corner: Corner | null } | null = null;
+  protected readonly live = signal<{ id: string; rect: PdfRect } | null>(null);
+  /** The click that follows a drag, or one that only lets go of what was selected, is not for the page. */
+  private spent = false;
+
   protected readonly matches = computed(() => this.studio.searchMatches().filter((x) => x.pageIndex === this.page().index));
 
   protected readonly pixelScale = computed(() => {
@@ -351,7 +508,10 @@ export class PageViewComponent {
     return Math.min(this.studio.zoom() * (window.devicePixelRatio || 1), Math.sqrt(MAX_PIXELS / (width * height)));
   });
 
+  private readonly noteBox = viewChild<ElementRef<HTMLTextAreaElement>>('noteBox');
+
   constructor() {
+    effect(() => this.noteBox()?.nativeElement.focus());
     const loader = inject(PageLoader);
     const pageIndex = computed(() => this.page().index);
     effect((onCleanup) => {
@@ -370,6 +530,16 @@ export class PageViewComponent {
     });
   }
 
+  protected changeNote(change: { contents?: string; colorHex?: string }): void {
+    this.studio.noteDraft.update((note) => (note ? { ...note, ...change } : null));
+  }
+
+  protected lacking(letters: string): string {
+    return letters.length > 8
+      ? "The document's own font cannot be reused here."
+      : `The document's own font has no ${[...letters].join(' ')}.`;
+  }
+
   protected follow(link: PageLink): void {
     if (link.target) this.studio.selectPage(link.target.pageIndex, link.target.y);
   }
@@ -377,6 +547,44 @@ export class PageViewComponent {
   protected cancelDrag(): void {
     this.dragStart = null;
     this.dragRect.set(null);
+  }
+
+  /** Where something staged is: under the pointer, while it is being moved. */
+  protected now(item: { id: string; rect: PdfRect }): PdfRect {
+    const live = this.live();
+    return live?.id === item.id ? live.rect : item.rect;
+  }
+
+  protected grab(
+    event: PointerEvent,
+    kind: 'mark' | 'text' | 'signature',
+    item: RedactionMark | TextEditItem | SignatureItem,
+    corner: Corner | null = null
+  ): void {
+    event.stopPropagation();
+    this.spent = false;
+    if (event.button !== 0 || this.studio.busy() || (event.target as Element).closest('button')) return;
+    this.studio.select(kind, item.id);
+    const from = this.clientToPdfPoint(event);
+    if (!from || ('textRects' in item && item.textRects?.length)) return;
+    this.held = { kind, id: item.id, rect: item.rect, from, corner };
+    // Moving is by pointer from here on, so the arrow keys should work on this and not on what had the focus before.
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+  }
+
+  private moveHeld(event: PointerEvent): void {
+    const held = this.held!;
+    const to = this.clientToPdfPoint(event);
+    if (!to) return;
+    const dx = to[0] - held.from[0];
+    const dy = to[1] - held.from[1];
+    if (!this.live()) {
+      // A click with an unsteady hand is still a click.
+      if (Math.hypot(dx, dy) * this.studio.zoom() < 4) return;
+      this.host.nativeElement.setPointerCapture(event.pointerId);
+    }
+    const { width, height } = this.page();
+    this.live.set({ id: held.id, rect: held.corner ? resized(held.rect, held.corner, dx, dy, held.kind === 'signature', width, height) : moved(held.rect, dx, dy, width, height) });
   }
 
   protected toLeftPct(r: PdfRect): number {
@@ -416,8 +624,8 @@ export class PageViewComponent {
     const pt = this.clientToPdfPoint(event);
     if (!pt) return;
 
-    this.studio.selectedRedactionId.set(null);
-    this.studio.selectedTextEditId.set(null);
+    this.spent = tool === 'sign' && this.studio.selectedSignatureId() !== null;
+    this.studio.select(null);
 
     if (tool === 'blackout' || tool === 'erase') {
       this.studio.textDraft.set(null);
@@ -429,10 +637,44 @@ export class PageViewComponent {
   }
 
   protected onStageClick(event: MouseEvent): void {
-    if (this.studio.activeTool() !== 'text' || this.studio.busy()) return;
+    const tool = this.studio.activeTool();
     const pt = this.clientToPdfPoint(event);
-    if (!pt) return;
+    if (!pt || this.spent || this.studio.busy()) {
+      this.spent = false;
+      return;
+    }
     const page = this.page();
+    if (tool === 'sign') {
+      if (this.studio.signature()) this.studio.placeSignature(page.index, pt);
+      else this.studio.signing.set(true);
+      return;
+    }
+    if (tool === 'select' || MARKUP_TOOLS.includes(tool)) {
+      const selection = document.getSelection();
+      if (selection && !selection.isCollapsed) return;
+      const area = (r: PdfRect) => (r[2] - r[0]) * (r[3] - r[1]);
+      const inside = (r: PdfRect) => pt[0] >= r[0] && pt[0] <= r[2] && pt[1] >= r[1] && pt[1] <= r[3];
+      const [hit] = this.studio
+        .notes()
+        .filter((n) => n.pageIndex === page.index && n.areas.some(inside))
+        .sort((a, b) => area(a.rect) - area(b.rect));
+      if (hit) {
+        this.studio.openNote(hit);
+      } else if (tool === 'comment' && !this.studio.noteDraft()) {
+        this.studio.noteDraft.set({
+          pageIndex: page.index,
+          type: 'Text',
+          rect: [pt[0], pt[1], pt[0] + 20, pt[1] + 20],
+          areas: [],
+          contents: '',
+          colorHex: this.studio.markupColor()
+        });
+      } else {
+        this.studio.noteDraft.set(null);
+      }
+      return;
+    }
+    if (tool !== 'text') return;
     const fontSize = this.studio.activeTextSize();
     const maxX = page.width - 16;
     const x = Math.min(pt[0], maxX - 60);
@@ -449,6 +691,10 @@ export class PageViewComponent {
   }
 
   protected onStagePointerMove(event: PointerEvent): void {
+    if (this.held) {
+      this.moveHeld(event);
+      return;
+    }
     if (!this.dragStart) return;
     const pt = this.clientToPdfPoint(event);
     if (!pt) return;
@@ -461,6 +707,16 @@ export class PageViewComponent {
   }
 
   protected onStagePointerUp(event: PointerEvent): void {
+    if (this.held) {
+      const live = this.live();
+      if (live) {
+        this.studio.place(this.held.kind, live.id, live.rect);
+        this.spent = true;
+      }
+      this.held = null;
+      this.live.set(null);
+      return;
+    }
     if (!this.dragStart) return;
     const rect = this.dragRect();
     this.dragStart = null;
@@ -478,9 +734,9 @@ export class PageViewComponent {
 
   protected openLineEditor(line: PageTextLine, event: MouseEvent): void {
     event.stopPropagation();
-    const mappedFont: PdfFontFamily = /cour|mono/i.test(line.fontName)
+    const mappedFont: PdfFontFamily = /cour|mono|consol/i.test(line.fontName)
       ? 'Cour'
-      : /time|serif/i.test(line.fontName)
+      : /time|serif|roman|georgia|garamond|minion|cambria|cmr/i.test(line.fontName) && !/sans/i.test(line.fontName)
         ? 'TiRo'
         : 'Helv';
     const pad = 1.5;
@@ -497,14 +753,20 @@ export class PageViewComponent {
       rect: [line.rect[0], line.rect[1], Math.max(line.rect[2] + 40, line.rect[0] + 180), line.rect[3] + 6],
       text: line.text.trim(),
       font: mappedFont,
-      fontSize: Math.max(8, Math.min(48, Math.round(line.fontSize))),
-      colorHex: line.colorHex
+      fontSize: line.fontSize,
+      colorHex: line.colorHex,
+      original: true
     });
+    this.studio.checkLetters();
   }
 
   protected openExistingTextEdit(edit: TextEditItem, event: MouseEvent): void {
     event.stopPropagation();
-    this.studio.selectedTextEditId.set(edit.id);
+    if (this.spent) {
+      this.spent = false;
+      return;
+    }
+    this.studio.select('text', edit.id);
     this.studio.textDraft.set({
       pageIndex: this.page().index,
       editingId: edit.id,
@@ -514,17 +776,25 @@ export class PageViewComponent {
       text: edit.text,
       font: edit.font,
       fontSize: edit.fontSize,
-      colorHex: edit.colorHex
+      colorHex: edit.colorHex,
+      original: edit.original
     });
+    this.studio.checkLetters();
   }
 
   protected updateDraftText(text: string): void {
     this.studio.textDraft.update((d) => (d ? { ...d, text } : null));
+    this.studio.checkLetters();
   }
 
   protected updateDraftFont(font: string): void {
+    if (font === 'Original') {
+      this.studio.textDraft.update((d) => (d ? { ...d, original: true } : null));
+      this.studio.checkLetters();
+      return;
+    }
     if (font !== 'Helv' && font !== 'TiRo' && font !== 'Cour') return;
-    this.studio.textDraft.update((d) => (d ? { ...d, font } : null));
+    this.studio.textDraft.update((d) => (d ? { ...d, font, original: false } : null));
   }
 
   protected updateDraftSize(fontSize: number): void {
@@ -543,7 +813,8 @@ export class PageViewComponent {
         text: draft.text,
         font: draft.font,
         fontSize: draft.fontSize,
-        colorHex: draft.colorHex
+        colorHex: draft.colorHex,
+        original: draft.original
       });
     } else {
       this.studio.addTextEdit({
@@ -554,7 +825,8 @@ export class PageViewComponent {
         text: draft.text,
         font: draft.font,
         fontSize: draft.fontSize,
-        colorHex: draft.colorHex
+        colorHex: draft.colorHex,
+        original: draft.original
       });
     }
     this.studio.textDraft.set(null);

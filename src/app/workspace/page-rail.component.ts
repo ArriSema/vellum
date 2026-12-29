@@ -102,7 +102,7 @@ import { IconComponent } from '../ui/icon/icon.component';
                     type="button"
                     class="vl-icon-btn h-6 w-6 hover:text-danger"
                     [disabled]="studio.pages().length <= 1 || studio.busy()"
-                    (click)="studio.deletePage(page.index)"
+                    (click)="studio.deletePages([page.index])"
                     title="Delete page"
                     aria-label="Delete page"
                   >
@@ -135,6 +135,23 @@ import { IconComponent } from '../ui/icon/icon.component';
           </button>
         </div>
       }
+      <button
+        type="button"
+        id="btn-details"
+        class="vl-round-btn w-full justify-center text-xs"
+        [class.text-accent]="studio.activeTool() === 'metadata'"
+        [attr.aria-pressed]="studio.activeTool() === 'metadata'"
+        (click)="studio.setTool(studio.activeTool() === 'metadata' ? 'select' : 'metadata'); closeIfSmall()"
+        title="See and scrub the file's hidden data"
+      >
+        <vl-icon name="policy" [size]="16" />
+        <span>Metadata</span>
+        @if (studio.metadataIssueCount() > 0) {
+          <span class="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-warn-soft px-1 text-[0.6875rem] font-bold text-warn">
+            {{ studio.metadataIssueCount() }}
+          </span>
+        }
+      </button>
     </aside>
   `
 })
@@ -166,6 +183,6 @@ export class PageRailComponent {
   protected pendingCountForPage(pageIndex: number): number {
     const r = this.studio.redactions().filter((x) => x.pageIndex === pageIndex).length;
     const t = this.studio.textEdits().filter((x) => x.pageIndex === pageIndex).length;
-    return r + t;
+    return r + t + this.studio.signatures().filter((x) => x.pageIndex === pageIndex).length;
   }
 }

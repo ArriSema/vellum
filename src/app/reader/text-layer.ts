@@ -1,4 +1,4 @@
-import { PageTextLine } from '../engine/pdf-models';
+import { PageTextLine, TextSpan } from '../engine/pdf-models';
 
 /** How far down its box a letter's baseline lies when the line is as high as the letters: close enough in every font. */
 const BASELINE = 0.8;
@@ -16,10 +16,11 @@ function family(fontName: string): string {
  */
 export function fillTextLayer(host: HTMLElement, lines: readonly PageTextLine[]): void {
   pen ??= document.createElement('canvas').getContext('2d');
-  const nodes = lines.flatMap((line) => {
+  const nodes = lines.flatMap((line, index) => {
     const el = document.createElement('div');
     el.className = 'vl-text-line';
     el.textContent = line.text;
+    el.dataset['line'] = String(index);
     const size = line.fontSize;
     const font = family(line.fontName);
     let stretch = 1;
@@ -38,6 +39,24 @@ export function fillTextLayer(host: HTMLElement, lines: readonly PageTextLine[])
   const end = document.createElement('div');
   end.className = 'vl-text-end';
   host.replaceChildren(...nodes, end);
+}
+
+/** The letters selected, as places in the lines of the pages they are on. */
+export function selectedSpans(scroller: HTMLElement): TextSpan[] {
+  const selection = document.getSelection();
+  if (!selection || selection.isCollapsed || selection.rangeCount === 0) return [];
+  const range = selection.getRangeAt(0);
+  if (!range.intersectsNode(scroller)) return [];
+  return Array.from(scroller.querySelectorAll<HTMLElement>('.vl-text-line')).flatMap((line) => {
+    const text = line.firstChild;
+    if (!text || !range.intersectsNode(line)) return [];
+    const start = range.startContainer === text ? range.startOffset : range.comparePoint(text, 0) < 0 ? Infinity : 0;
+    const length = line.textContent!.length;
+    const end = range.endContainer === text ? range.endOffset : range.comparePoint(text, length) > 0 ? 0 : length;
+    if (start >= end) return [];
+    const page = line.closest<HTMLElement>('[data-page]')!;
+    return [{ pageIndex: Number(page.dataset['page']), line: Number(line.dataset['line']), start, end }];
+  });
 }
 
 /**

@@ -3,6 +3,10 @@ import { ToastService } from '../ui/toast.service';
 import {
   DEFAULT_SANITIZE_OPTIONS,
   DocumentSummary,
+  FormField,
+  MARKUP_COLORS,
+  MarkupKind,
+  PageNote,
   PageInfo,
   PagePlace,
   PdfFontFamily,
@@ -12,22 +16,33 @@ import {
   RedactionMode,
   SanitizeOptions,
   SearchMatch,
+  SignatureItem,
+  TextSpan,
   TextDraft,
   TextEditItem,
   ToolMode,
   VerificationReport
 } from './pdf-models';
+import { moveTogether } from './page-order';
 import { rotateRect } from './rotate-rect';
 
 interface HistorySnapshot {
   bytes: Uint8Array;
   redactions: RedactionMark[];
   textEdits: TextEditItem[];
+  signatures: SignatureItem[];
   activePageIndex: number;
   redacted: boolean;
 }
 
 type EngineResult = { summary: DocumentSummary; bytes: Uint8Array };
+
+type StagedKind = 'mark' | 'text' | 'signature';
+
+/** A comment being written. One not yet in the file has no index. */
+export type NoteDraft = Omit<PageNote, 'index'> & { index?: number };
+
+const MARKUP_KINDS: Partial<Record<ToolMode, MarkupKind>> = { highlight: 'Highlight', underline: 'Underline', strikeout: 'StrikeOut' };
 
 const MAX_HISTORY = 25;
 const SEARCH_PAGES = 16;
@@ -46,6 +61,11 @@ export class PdfStudioService {
   /** Whether a redaction has been applied to this document (it names the exported file). */
   private readonly redacted = signal(false);
   private searchRun = 0;
+  /** Fields being written to the file, and the change under way: see fillField. */
+  private filling: Promise<void> = Promise.resolve();
+  private changing: Promise<unknown> = Promise.resolve();
+  private nudgedAt = 0;
+  private letterTimer = 0;
 
   // Core document signals
   readonly engineReady = signal(false);
@@ -70,6 +90,19 @@ export class PdfStudioService {
   readonly textEdits = signal<TextEditItem[]>([]);
   readonly selectedTextEditId = signal<string | null>(null);
   readonly textDraft = signal<TextDraft | null>(null);
+
+  // Staged signatures, and the one in hand. It is kept only until this window is closed.
+  readonly signatures = signal<SignatureItem[]>([]);
+  readonly selectedSignatureId = signal<string | null>(null);
+  readonly signature = signal<{ image: Uint8Array; url: string; ratio: number } | null>(null);
+  readonly signing = signal(false);
+
+  // Mark-up and form fields, which are written to the file at once
+  readonly markupColor = signal<string>(MARKUP_COLORS[0].hex);
+  readonly textSelection = signal<TextSpan[]>([]);
+  readonly noteDraft = signal<NoteDraft | null>(null);
+  /** Something typed in a field that has not reached the file yet. */
+  readonly typing = signal(false);
   readonly activeTextFont = signal<PdfFontFamily>('Helv');
   readonly activeTextSize = signal(12);
   readonly activeTextColor = signal('#1B2230');
@@ -110,11 +143,13 @@ export class PdfStudioService {
   readonly metadata = computed<PdfMetadata | null>(() => this.summary()?.metadata ?? null);
   readonly canUndo = computed(() => this.undoStack().length > 0);
   readonly canRedo = computed(() => this.redoStack().length > 0);
-  readonly pendingCount = computed(() => this.redactions().length + this.textEdits().length);
+  readonly pendingCount = computed(() => this.redactions().length + this.textEdits().length + this.signatures().length);
   /** Work that closing the document would lose. */
-  readonly unsaved = computed(() => this.pendingCount() > 0 || this.currentBytes() !== this.keptBytes());
+  readonly unsaved = computed(() => this.pendingCount() > 0 || this.typing() || this.currentBytes() !== this.keptBytes());
 
   readonly outline = computed(() => this.summary()?.outline ?? []);
+  readonly notes = computed(() => this.summary()?.notes ?? []);
+  readonly fields = computed(() => this.summary()?.fields ?? []);
 
   readonly metadataIssueCount = computed(() => {
     const m = this.metadata();
@@ -167,6 +202,7 @@ export class PdfStudioService {
   }
 
   async openFile(file: File, password?: string): Promise<void> {
+    await this.settle();
     await this.attempt('Opening PDF…', async () => {
       const bytes = new Uint8Array(await file.arrayBuffer());
       try {
@@ -194,7 +230,9 @@ export class PdfStudioService {
     });
   }
 
-  closeDocument(): void {
+  async closeDocument(): Promise<void> {
+    await this.settle();
+    this.clearDrafts();
     this.searchRun++;
     this.findOpen.set(false);
     this.version.update((v) => v + 1);
@@ -219,6 +257,14 @@ export class PdfStudioService {
     if (tool === 'search') this.findOpen.set(false);
     else if (tool === 'pages' && this.findOpen()) this.closeFind();
     this.activeTool.set(tool);
+  }
+
+  private clearDrafts(): void {
+    this.signatures.set([]);
+    this.select(null);
+    this.noteDraft.set(null);
+    this.textSelection.set([]);
+    this.typing.set(false);
   }
 
   /** Goes to a page, or a place on it (in points from its top). */
@@ -324,6 +370,18 @@ export class PdfStudioService {
     this.textEdits.update((list) => list.map((item) => (item.id === id ? { ...item, ...patch } : item)));
   }
 
+  /** Sees whether the document's own font has the letters of the words being written, once the typing pauses. */
+  checkLetters(): void {
+    window.clearTimeout(this.letterTimer);
+    this.letterTimer = window.setTimeout(async () => {
+      const draft = this.textDraft();
+      if (!draft?.original || !draft.originalRect) return;
+      const { pageIndex, originalRect: area, text } = draft;
+      const missing = await this.callWorker<string>({ type: 'missingLetters', pageIndex, area, text }).catch(() => '');
+      this.textDraft.update((d) => (d && d.text === text && d.originalRect === area ? { ...d, missing } : d));
+    }, 150);
+  }
+
   removeTextEdit(id: string): void {
     this.pushUndo();
     this.textEdits.update((list) => list.filter((item) => item.id !== id));
@@ -417,7 +475,8 @@ export class PdfStudioService {
     if (!this.hasDocument()) return null;
     const redactions = this.redactions();
     const textEdits = this.textEdits();
-    if (redactions.length === 0 && textEdits.length === 0) {
+    const signatures = this.signatures();
+    if (this.pendingCount() === 0) {
       this.toast.show('Nothing is staged to apply.', 'info');
       return null;
     }
@@ -428,15 +487,17 @@ export class PdfStudioService {
         type: 'applyEdits',
         redactions,
         textEdits,
-        sanitize: this.scrubOnApply() ? this.sanitizeOptions() : undefined
+        signatures,
+        // Only a redaction is a reason to: adding a line of text should not cost a document its bookmarks and comments.
+        sanitize: redactions.length > 0 && this.scrubOnApply() ? this.sanitizeOptions() : undefined
       });
       this.accept(res);
       if (redactions.length > 0) this.redacted.set(true);
       // Only those sent: one drawn while this ran is still waiting.
       this.redactions.update((list) => list.filter((r) => !redactions.includes(r)));
       this.textEdits.update((list) => list.filter((e) => !textEdits.includes(e)));
-      this.selectedRedactionId.set(null);
-      this.selectedTextEditId.set(null);
+      this.signatures.update((list) => list.filter((x) => !signatures.includes(x)));
+      this.select(null);
       if (redactions.length > 0 || !res.verification.verified) this.lastVerification.set(res.verification);
       report = res.verification;
 
@@ -452,8 +513,8 @@ export class PdfStudioService {
   // --- Page Management ---
 
   async rotatePage(pageIndex: number, deltaDegrees: 90 | -90): Promise<void> {
-    if (this.textEdits().some((e) => e.pageIndex === pageIndex)) {
-      this.toast.show('Apply or remove the text staged on this page before turning it.', 'info');
+    if ([...this.textEdits(), ...this.signatures()].some((e) => e.pageIndex === pageIndex)) {
+      this.toast.show('Apply or remove the text and signatures staged on this page before turning it.', 'info');
       return;
     }
     const page = this.pages()[pageIndex];
@@ -469,13 +530,13 @@ export class PdfStudioService {
   }
 
   async movePage(fromIndex: number, toIndex: number): Promise<void> {
-    const count = this.summary()?.pageCount ?? 0;
-    if (fromIndex < 0 || toIndex < 0 || fromIndex >= count || toIndex >= count || fromIndex === toIndex) return;
-    const order = Array.from({ length: count }, (_, i) => i);
-    const [moved] = order.splice(fromIndex, 1);
-    order.splice(toIndex, 0, moved);
+    if (toIndex < 0 || toIndex >= this.pages().length) return;
+    await this.reorderPages(moveTogether(this.pages().length, fromIndex, toIndex, new Set()));
+  }
 
-    await this.change('Moving page…', async () => {
+  async reorderPages(order: number[]): Promise<void> {
+    if (order.every((page, i) => page === i)) return;
+    await this.change('Moving pages…', async () => {
       this.accept(await this.callWorker<EngineResult>({ type: 'reorderPages', newOrder: order }), true);
       this.remapStagedPages((page) => order.indexOf(page));
       // Whichever page was open stays open.
@@ -494,23 +555,25 @@ export class PdfStudioService {
       ];
       this.redactions.update(copy);
       this.textEdits.update(copy);
+      this.signatures.update(copy);
       this.selectPage(pageIndex + 1);
       this.toast.show(`Duplicated page ${pageIndex + 1}.`, 'success');
     });
   }
 
-  async deletePage(pageIndex: number): Promise<void> {
-    if ((this.summary()?.pageCount ?? 0) <= 1) {
+  async deletePages(pages: number[]): Promise<void> {
+    if (pages.length >= this.pages().length) {
       this.toast.show('A PDF must keep at least one page.', 'danger');
       return;
     }
-    await this.change('Deleting page…', async () => {
-      this.accept(await this.callWorker<EngineResult>({ type: 'deletePage', pageIndex }), true);
-      this.remapStagedPages((page) => (page === pageIndex ? -1 : page > pageIndex ? page - 1 : page));
-      const last = this.pages().length - 1;
+    const going = new Set(pages);
+    const newIndex = (page: number) => (going.has(page) ? -1 : page - pages.filter((p) => p < page).length);
+    await this.change(pages.length === 1 ? 'Deleting page…' : 'Deleting pages…', async () => {
+      this.accept(await this.callWorker<EngineResult>({ type: 'deletePages', pageIndices: pages }), true);
+      this.remapStagedPages(newIndex);
       const page = this.activePageIndex();
-      this.selectPage(Math.min(page > pageIndex ? page - 1 : page, last));
-      this.toast.show(`Deleted page ${pageIndex + 1}.`, 'info');
+      this.selectPage(Math.max(0, Math.min(page - pages.filter((p) => p < page).length, this.pages().length - 1)));
+      this.toast.show(pages.length === 1 ? `Deleted page ${pages[0] + 1}.` : `Deleted ${pages.length} pages.`, 'info');
     });
   }
 
@@ -533,20 +596,160 @@ export class PdfStudioService {
     });
   }
 
-  async extractPage(pageIndex: number): Promise<void> {
-    if ([...this.redactions(), ...this.textEdits()].some((x) => x.pageIndex === pageIndex)) {
-      this.toast.show('This page has changes staged. Apply them first, or the copy would still hold the original content.', 'danger', 6000);
+  async extractPages(pages: number[]): Promise<void> {
+    await this.settle();
+    if ([...this.redactions(), ...this.textEdits(), ...this.signatures()].some((x) => pages.includes(x.pageIndex))) {
+      this.toast.show('Changes are staged on these pages. Apply them first, or the copy would still hold the original content.', 'danger', 6000);
       return;
     }
-    await this.attempt(`Extracting page ${pageIndex + 1}…`, async () => {
-      const bytes = await this.callWorker<Uint8Array>({
-        type: 'extractPages',
-        pageIndices: [pageIndex]
-      });
+    const one = pages.length === 1;
+    await this.attempt(one ? `Extracting page ${pages[0] + 1}…` : 'Extracting pages…', async () => {
+      const pageIndices = [...pages].sort((a, b) => a - b);
+      const bytes = await this.callWorker<Uint8Array>({ type: 'extractPages', pageIndices });
       const base = (this.filename() ?? 'document.pdf').replace(/\.pdf$/i, '');
-      this.triggerDownload(new Uint8Array(bytes), `${base}-page-${pageIndex + 1}.pdf`);
-      this.toast.show(`Downloaded page ${pageIndex + 1}.`, 'success');
+      this.triggerDownload(new Uint8Array(bytes), `${base}-${one ? `page-${pages[0] + 1}` : `${pages.length}-pages`}.pdf`);
+      this.toast.show(one ? `Downloaded page ${pages[0] + 1}.` : `Downloaded ${pages.length} pages as one PDF.`, 'success');
     });
+  }
+
+  // --- Filling in forms ---
+
+  /**
+   * Writes a field to the file. This does not hold up the reader, who is on to the next field by now: fields wait for
+   * one another and for any change under way, and any later change, export or printout waits for them.
+   */
+  fillField(field: FormField, value: string | boolean): Promise<void> {
+    const before = Promise.all([this.filling, this.changing]);
+    this.filling = before.then(async () => {
+      if (!this.hasDocument()) return;
+      const undo = this.undoStack();
+      const redo = this.redoStack();
+      this.pushUndo();
+      try {
+        const { pageIndex, index, name } = field;
+        this.accept(await this.callWorker<EngineResult>({ type: 'fillField', pageIndex, index, name, value }));
+      } catch (err) {
+        this.undoStack.set(undo);
+        this.redoStack.set(redo);
+        this.toast.show((err as Error).message, 'danger', 6000);
+      }
+    });
+    return this.filling;
+  }
+
+  private async settle(): Promise<void> {
+    let seen: Promise<void>;
+    do {
+      seen = this.filling;
+      await seen;
+    } while (seen !== this.filling);
+  }
+
+  // --- Mark-up ---
+
+  /** Marks up the words selected, with the tool in hand. */
+  async markUpSelection(): Promise<void> {
+    const spans = this.textSelection();
+    const kind = MARKUP_KINDS[this.activeTool()];
+    if (!kind || spans.length === 0) return;
+    this.textSelection.set([]);
+    document.getSelection()?.removeAllRanges();
+    await this.change('Marking up…', async () => {
+      this.accept(await this.callWorker<EngineResult>({ type: 'addMarkup', kind, spans, colorHex: this.markupColor() }));
+    });
+  }
+
+  async saveNote(note: NoteDraft): Promise<void> {
+    this.noteDraft.set(null);
+    const { pageIndex, contents, colorHex } = note;
+    if (note.index === undefined && !contents.trim()) return;
+    await this.change('Saving comment…', async () => {
+      this.accept(
+        await this.callWorker<EngineResult>(
+          note.index === undefined
+            ? { type: 'addComment', pageIndex, at: [note.rect[0], note.rect[1]], contents, colorHex }
+            : { type: 'changeNote', note: { pageIndex, index: note.index, type: note.type }, change: { contents, colorHex } }
+        )
+      );
+    });
+  }
+
+  async deleteNote(note: Pick<PageNote, 'pageIndex' | 'index' | 'type'>): Promise<void> {
+    this.noteDraft.set(null);
+    const { pageIndex, index, type } = note;
+    await this.change('Deleting…', async () => {
+      this.accept(await this.callWorker<EngineResult>({ type: 'changeNote', note: { pageIndex, index, type }, change: null }));
+    });
+  }
+
+  openNote(note: PageNote): void {
+    this.noteDraft.set({ ...note });
+  }
+
+  // --- Signatures ---
+
+  placeSignature(pageIndex: number, at: [number, number]): void {
+    const ink = this.signature();
+    const page = this.pages()[pageIndex];
+    if (!ink || !page) return;
+    const width = Math.min(170, page.width * 0.4, page.height * 0.4 * ink.ratio);
+    const height = width / ink.ratio;
+    const x = Math.max(0, Math.min(page.width - width, at[0] - width / 2));
+    const y = Math.max(0, Math.min(page.height - height, at[1] - height / 2));
+    this.pushUndo();
+    const item: SignatureItem = { id: `sig-${Date.now()}`, pageIndex, rect: [x, y, x + width, y + height], image: ink.image, url: ink.url };
+    this.signatures.update((list) => [...list, item]);
+    this.select('signature', item.id);
+  }
+
+  removeSignature(id: string): void {
+    this.pushUndo();
+    this.signatures.update((list) => list.filter((x) => x.id !== id));
+  }
+
+  // --- Moving what is staged ---
+
+  select(kind: StagedKind | null, id = ''): void {
+    this.selectedRedactionId.set(kind === 'mark' ? id : null);
+    this.selectedTextEditId.set(kind === 'text' ? id : null);
+    this.selectedSignatureId.set(kind === 'signature' ? id : null);
+  }
+
+  /** Puts something staged in another place, or at another size. A match found by Search stays on its letters. */
+  place(kind: StagedKind, id: string, rect: PdfRect, keepHistory = true): void {
+    if (keepHistory) this.pushUndo();
+    if (kind === 'mark') {
+      this.redactions.update((list) => list.map((x) => (x.id === id && !x.textRects?.length ? { ...x, rect } : x)));
+    } else if (kind === 'signature') {
+      this.signatures.update((list) => list.map((x) => (x.id === id ? { ...x, rect } : x)));
+    } else {
+      this.textEdits.update((list) =>
+        list.map((x) => {
+          if (x.id !== id) return x;
+          const [dx, dy] = x.shift ?? [0, 0];
+          return { ...x, rect, shift: [dx + rect[0] - x.rect[0], dy + rect[1] - x.rect[1]] as [number, number] };
+        })
+      );
+    }
+  }
+
+  /** Moves whatever staged thing is selected by a little. Returns whether there was one. */
+  nudge(dx: number, dy: number): boolean {
+    const [kind, item] = [
+      ['mark', this.redactions().find((x) => x.id === this.selectedRedactionId() && !x.textRects?.length)] as const,
+      ['text', this.textEdits().find((x) => x.id === this.selectedTextEditId())] as const,
+      ['signature', this.signatures().find((x) => x.id === this.selectedSignatureId())] as const
+    ].find(([, x]) => x) ?? [null, null];
+    const page = item && this.pages()[item.pageIndex];
+    if (!kind || !item || !page) return false;
+    const [x0, y0, x1, y1] = item.rect;
+    const x = Math.max(-x0, Math.min(page.width - x1, dx));
+    const y = Math.max(-y0, Math.min(page.height - y1, dy));
+    // A run of key presses is one step to undo.
+    const now = Date.now();
+    this.place(kind, item.id, [x0 + x, y0 + y, x1 + x, y1 + y], now - this.nudgedAt > 1000);
+    this.nudgedAt = now;
+    return true;
   }
 
   // --- Metadata Editing & Scrubbing ---
@@ -568,6 +771,7 @@ export class PdfStudioService {
   // --- Export ---
 
   async exportPdf(): Promise<void> {
+    await this.settle();
     if (!this.hasDocument() || this.busy()) return;
     if (this.pendingCount() > 0) {
       const report = await this.applyPendingChanges();
@@ -587,7 +791,8 @@ export class PdfStudioService {
   }
 
   /** Opens the browser's own print window on the document as it stands. */
-  printPdf(): void {
+  async printPdf(): Promise<void> {
+    await this.settle();
     const bytes = this.currentBytes();
     if (!bytes || this.busy()) return;
     if (this.pendingCount() > 0) {
@@ -632,6 +837,7 @@ export class PdfStudioService {
 
   /** Takes the last entry of one history and puts where we are now on the other. */
   private async step(from: WritableSignal<HistorySnapshot[]>, to: WritableSignal<HistorySnapshot[]>): Promise<void> {
+    await this.settle();
     const snap = from().at(-1);
     const now = this.snapshot();
     if (!snap || !now || this.busy()) return;
@@ -665,6 +871,7 @@ export class PdfStudioService {
       bytes,
       redactions: this.redactions(),
       textEdits: this.textEdits(),
+      signatures: this.signatures(),
       activePageIndex: this.activePageIndex(),
       redacted: this.redacted()
     };
@@ -673,6 +880,7 @@ export class PdfStudioService {
   private restore(snap: HistorySnapshot): void {
     this.redactions.set(snap.redactions);
     this.textEdits.set(snap.textEdits);
+    this.signatures.set(snap.signatures);
     this.activePageIndex.set(snap.activePageIndex);
     this.redacted.set(snap.redacted);
   }
@@ -690,6 +898,7 @@ export class PdfStudioService {
       list.map((x) => ({ ...x, pageIndex: newIndex(x.pageIndex) })).filter((x) => x.pageIndex >= 0);
     this.redactions.update(move);
     this.textEdits.update(move);
+    this.signatures.update(move);
   }
 
   /** Takes on the engine's new version of the document. An earlier check no longer describes it. */
@@ -711,6 +920,7 @@ export class PdfStudioService {
 
   /** One change to the document, which undo takes back. A change that fails leaves no undo step behind. */
   private async change(label: string, fn: () => Promise<void>): Promise<void> {
+    await this.settle();
     if (this.busy()) return;
     const undo = this.undoStack();
     const redo = this.redoStack();
@@ -727,10 +937,16 @@ export class PdfStudioService {
   }
 
   /** Runs one thing at a time, showing what it is and, if it fails, why. */
-  private async attempt(label: string, fn: () => Promise<void>): Promise<boolean> {
-    if (this.busy()) return false;
+  private attempt(label: string, fn: () => Promise<void>): Promise<boolean> {
+    if (this.busy()) return Promise.resolve(false);
     this.busy.set(true);
     this.busyLabel.set(label);
+    const run = this.run(fn);
+    this.changing = run;
+    return run;
+  }
+
+  private async run(fn: () => Promise<void>): Promise<boolean> {
     try {
       await fn();
       return true;
@@ -760,8 +976,7 @@ export class PdfStudioService {
     this.fit.set('auto');
     this.redactions.set([]);
     this.textEdits.set([]);
-    this.selectedRedactionId.set(null);
-    this.selectedTextEditId.set(null);
+    this.clearDrafts();
     this.searchMatches.set([]);
     this.searchQuery.set('');
     this.lastVerification.set(null);
