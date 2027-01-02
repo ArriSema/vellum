@@ -20,31 +20,34 @@ export function leaveForm(doc: Doc, pages: number[]): void {
   const going = new Set(pages);
   // A page can be listed twice, and is then still there.
   const staying = new Set(range(doc.countPages()).filter((p) => !going.has(p)).map((p) => doc.findPage(p).asIndirect()));
+  for (const page of going) {
+    if (staying.has(doc.findPage(page).asIndirect())) continue;
+    annotsOn(doc, page).filter((a) => kindOf(a) === 'Widget').forEach((widget) => leaveFormAlone(doc, widget));
+  }
+}
+
+/** Takes one box out of the form and empties it, with the field it belongs to if that has no other. */
+export function leaveFormAlone(doc: Doc, widget: Obj): void {
   const form = entry(doc.getTrailer(), 'Root', 'AcroForm');
   const without = (list: Obj, gone: Obj) => {
     const kept = doc.newArray();
     listOf(list).filter((x) => !same(x, gone)).forEach((x) => kept.push(x));
     return kept;
   };
-  for (const page of going) {
-    if (staying.has(doc.findPage(page).asIndirect())) continue;
-    for (const widget of annotsOn(doc, page).filter((a) => kindOf(a) === 'Widget')) {
-      if (form.isDictionary()) form.delete('XFA');
-      let field = widget;
-      for (let depth = 0; depth < 32 && field.isDictionary(); depth++) {
-        const parent = field.get('Parent');
-        for (const key of ['V', 'DV', 'RV', 'TU', 'Opt', 'AP', 'MK', 'AA', 'A']) field.delete(key);
-        if (form.isDictionary() && form.get('CO').isArray()) form.put('CO', without(form.get('CO'), field));
-        if (!parent.isDictionary()) {
-          if (form.isDictionary()) form.put('Fields', without(form.get('Fields'), field));
-          break;
-        }
-        const others = without(parent.get('Kids'), field);
-        parent.put('Kids', others);
-        if (others.length > 0) break;
-        field = parent;
-      }
+  if (form.isDictionary()) form.delete('XFA');
+  let field = widget;
+  for (let depth = 0; depth < 32 && field.isDictionary(); depth++) {
+    const parent = field.get('Parent');
+    for (const key of ['V', 'DV', 'RV', 'TU', 'Opt', 'AP', 'MK', 'AA', 'A']) field.delete(key);
+    if (form.isDictionary() && form.get('CO').isArray()) form.put('CO', without(form.get('CO'), field));
+    if (!parent.isDictionary()) {
+      if (form.isDictionary()) form.put('Fields', without(form.get('Fields'), field));
+      return;
     }
+    const others = without(parent.get('Kids'), field);
+    parent.put('Kids', others);
+    if (others.length > 0) return;
+    field = parent;
   }
 }
 

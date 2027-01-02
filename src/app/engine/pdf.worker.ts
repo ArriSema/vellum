@@ -1,5 +1,6 @@
 /// <reference lib="webworker" />
 
+import { FieldChange } from './form-build';
 import { OutlineEdit } from './page-crop';
 import { heicToJpeg } from './heic';
 import { MuPdfCore, MuPdfModule, PasswordError } from './mupdf-core';
@@ -7,6 +8,7 @@ import type {
   MarkupKind,
   PageNote,
   PageTurn,
+  NewFieldKind,
   PictureFormat,
   SmallerLevel,
   SourceFile,
@@ -43,6 +45,9 @@ type WorkerCommand =
   | { type: 'insertBlankPage'; afterIndex: number }
   | { type: 'cropPages'; pageIndices: number[]; box: PdfRect; remove: boolean }
   | { type: 'uncropPages'; pageIndices: number[] }
+  | { type: 'addField'; pageIndex: number; kind: NewFieldKind; rect: PdfRect }
+  | { type: 'changeField'; pageIndex: number; index: number; name: string; change: FieldChange }
+  | { type: 'deleteField'; pageIndex: number; index: number; name: string }
   | { type: 'editOutline'; edit: OutlineEdit }
   | { type: 'protectedCopy'; flatten: boolean; password: string }
   | { type: 'combineFiles' | 'addFiles'; files: SourceFile[] }
@@ -173,6 +178,15 @@ addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
         break;
       case 'uncropPages':
         result = core.uncropPages(command.pageIndices);
+        break;
+      case 'addField':
+        result = core.addField(command.pageIndex, command.kind, command.rect);
+        break;
+      case 'changeField':
+        result = core.changeField(command.pageIndex, command.index, command.name, command.change);
+        break;
+      case 'deleteField':
+        result = core.deleteField(command.pageIndex, command.index, command.name);
         break;
       case 'editOutline':
         result = core.editOutline(command.edit);

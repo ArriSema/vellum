@@ -37,10 +37,11 @@ const GROUPS: ToolGroup[] = [
     id: 'text',
     label: 'Edit',
     icon: 'edit',
-    hint: 'Change text, add text, sign and crop',
+    hint: 'Change text, add text, sign, make forms and crop',
     tools: [
       { id: 'text', label: 'Text', icon: 'text_fields', hint: 'Click a line to edit it, or an empty spot to add text' },
       { id: 'sign', label: 'Sign', icon: 'signature', hint: 'Click where your signature should go' },
+      { id: 'field', label: 'Form', icon: 'ballot', hint: 'Click or drag where a field should go. Fill it in under Read' },
       { id: 'crop', label: 'Crop', icon: 'crop', hint: 'Drag a box round what to keep' }
     ]
   },
@@ -314,6 +315,24 @@ const THEME_LABELS = { system: 'Theme: as the device', light: 'Theme: light', da
             }
           }
 
+          @if (studio.activeTool() === 'field') {
+            <span class="h-3.5 w-px bg-line"></span>
+            <div class="flex items-center gap-0.5" role="group" aria-label="Kind of field">
+              @for (kind of fieldKinds; track kind.id) {
+                <button
+                  type="button"
+                  [id]="'field-' + kind.id"
+                  class="vl-ribbon-item whitespace-nowrap px-2.5 py-1 text-xs"
+                  [class]="studio.fieldKind() === kind.id ? 'bg-accent-soft font-semibold text-accent' : ''"
+                  [attr.aria-pressed]="studio.fieldKind() === kind.id"
+                  (click)="studio.fieldKind.set(kind.id)"
+                >
+                  {{ kind.label }}
+                </button>
+              }
+            </div>
+          }
+
           @if (studio.activeTool() === 'crop') {
             @if (studio.cropBox(); as box) {
               <span class="h-3.5 w-px bg-line"></span>
@@ -493,6 +512,11 @@ export class RibbonBarComponent {
   /** The tool last used in each group, which choosing the group brings back. */
   private readonly last = new Map<ToolGroup, ToolMode>();
 
+  protected readonly fieldKinds = [
+    { id: 'text', label: 'Text box' },
+    { id: 'checkbox', label: 'Tick box' },
+    { id: 'choice', label: 'List' }
+  ] as const;
   protected readonly cropAll = signal(false);
   protected toCrop(): number[] {
     const page = this.studio.cropBox()!.pageIndex;

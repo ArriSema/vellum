@@ -9,6 +9,7 @@ export type ToolMode =
   | 'text'
   | 'sign'
   | 'crop'
+  | 'field'
   | 'blackout'
   | 'erase'
   | 'search'
@@ -189,6 +190,9 @@ export interface FormField {
   maxLength: number;
   options: { value: string; label: string }[];
 }
+
+/** The kinds of field that can be put on a page. */
+export type NewFieldKind = 'text' | 'checkbox' | 'choice';
 
 /** A line of words read from a picture of text, in points on the page. */
 export interface ScanLine {

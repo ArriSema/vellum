@@ -560,6 +560,12 @@ export class AppComponent {
     }
 
     if (event.key === 'Delete' || event.key === 'Backspace') {
+      const field = this.studio.fieldInHand();
+      if (field) {
+        event.preventDefault();
+        void this.studio.deleteField(field);
+        return;
+      }
       const selRed = this.studio.selectedRedactionId();
       if (selRed) {
         event.preventDefault();

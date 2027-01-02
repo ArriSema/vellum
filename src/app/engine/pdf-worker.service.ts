@@ -7,6 +7,7 @@ import {
   LINE_COLORS,
   MARKUP_COLORS,
   MarkupKind,
+  NewFieldKind,
   PageNote,
   PageInfo,
   PagePlace,
@@ -30,6 +31,7 @@ import {
 } from './pdf-models';
 import { FileHandle } from './file-access';
 import { inOrder, kindOf, sourceOf } from './source-files';
+import type { FieldChange } from './form-build';
 import type { OutlineEdit } from './page-crop';
 import { moveTogether } from './page-order';
 import { Part } from './split';
@@ -191,6 +193,13 @@ export class PdfStudioService {
   readonly stoppable = signal(false);
   /** The other ways to export, while they are open, and the pages chosen for them. */
   readonly exporting = signal<{ kind: ExportKind; pages: number[] } | null>(null);
+  /** What kind of field is put on a page next, and the one being set up. */
+  readonly fieldKind = signal<NewFieldKind>('text');
+  readonly fieldHeld = signal<{ pageIndex: number; index: number } | null>(null);
+  readonly fieldInHand = computed<FormField | null>(() => {
+    const held = this.fieldHeld();
+    return this.fields().find((f) => f.pageIndex === held?.pageIndex && f.index === held.index) ?? null;
+  });
   /** The box drawn on a page to crop to. */
   readonly cropBox = signal<{ pageIndex: number; rect: PdfRect } | null>(null);
   /** The pages whose words lie sideways or upside down, and whether the offer to turn them has been put away. */
@@ -393,6 +402,7 @@ export class PdfStudioService {
     if (tool === 'search') this.findOpen.set(false);
     else if (tool === 'pages' && this.findOpen()) this.closeFind();
     this.cropBox.set(null);
+    this.fieldHeld.set(null);
     this.activeTool.set(tool);
   }
 
@@ -401,6 +411,7 @@ export class PdfStudioService {
     this.select(null);
     this.noteDraft.set(null);
     this.cropBox.set(null);
+    this.fieldHeld.set(null);
     this.textSelection.set([]);
     this.typing.set(false);
   }
@@ -891,6 +902,28 @@ export class PdfStudioService {
    * one another and for any change under way, and any later change, export or printout waits for them.
    */
   fillField(field: FormField, value: string | boolean): Promise<void> {
+    const { pageIndex, index, name } = field;
+    return this.inTurn({ type: 'fillField', pageIndex, index, name, value });
+  }
+
+  /** Puts a new field on a page, and takes it in hand. */
+  addField(pageIndex: number, rect: PdfRect): Promise<void> {
+    return this.inTurn({ type: 'addField', pageIndex, kind: this.fieldKind(), rect }, () => {
+      const last = this.fields().filter((f) => f.pageIndex === pageIndex).at(-1);
+      if (last) this.fieldHeld.set({ pageIndex, index: last.index });
+    });
+  }
+
+  changeField({ pageIndex, index, name }: FormField, change: FieldChange): Promise<void> {
+    return this.inTurn({ type: 'changeField', pageIndex, index, name, change });
+  }
+
+  deleteField({ pageIndex, index, name }: FormField): Promise<void> {
+    this.fieldHeld.set(null);
+    return this.inTurn({ type: 'deleteField', pageIndex, index, name });
+  }
+
+  private inTurn(command: { type: string } & Record<string, unknown>, then?: () => void): Promise<void> {
     const before = Promise.all([this.filling, this.changing]);
     this.filling = before.then(async () => {
       if (!this.hasDocument()) return;
@@ -898,8 +931,8 @@ export class PdfStudioService {
       const redo = this.redoStack();
       this.pushUndo();
       try {
-        const { pageIndex, index, name } = field;
-        this.accept(await this.callWorker<EngineResult>({ type: 'fillField', pageIndex, index, name, value }));
+        this.accept(await this.callWorker<EngineResult>(command));
+        then?.();
       } catch (err) {
         this.undoStack.set(undo);
         this.redoStack.set(redo);
@@ -1405,6 +1438,7 @@ export class PdfStudioService {
   private async step(from: WritableSignal<HistorySnapshot[]>, to: WritableSignal<HistorySnapshot[]>): Promise<void> {
     await this.settle();
     this.noteDraft.set(null);
+    this.fieldHeld.set(null);
     const snap = from().at(-1);
     const now = this.snapshot();
     if (!snap || !now || this.busy()) return;
@@ -1477,6 +1511,7 @@ export class PdfStudioService {
     if (pagesMoved) {
       this.layoutVersion.update((v) => v + 1);
       this.cropBox.set(null);
+      this.fieldHeld.set(null);
     }
     this.lastVerification.set(null);
   }

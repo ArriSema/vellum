@@ -1,5 +1,6 @@
 import { ChangeDetectionStrategy, Component, ElementRef, computed, effect, inject, input, signal, untracked, viewChild } from '@angular/core';
 import {
+  FormField,
   LINE_COLORS,
   MARKUP_COLORS,
   PageInfo,
@@ -311,6 +312,80 @@ const NOTE_TITLES: Record<string, string> = { Highlight: 'Highlight', Underline:
       </div>
     }
 
+    <!-- The form's fields, being made -->
+    @if (studio.activeTool() === 'field') {
+      @for (field of fields(); track field.index) {
+        @let box = { id: 'field-' + field.index, rect: field.rect };
+        @let held = studio.fieldInHand() === field;
+        <div
+          class="vl-movable absolute border bg-accent/10"
+          [class]="held ? 'border-2 border-accent' : 'border-accent/60'"
+          [attr.data-field]="field.name"
+          [style.left.%]="toLeftPct(now(box))"
+          [style.top.%]="toTopPct(now(box))"
+          [style.width.%]="toWidthPct(now(box))"
+          [style.height.%]="toHeightPct(now(box))"
+          [title]="field.label"
+          (pointerdown)="grab($event, 'field', box)"
+          (click)="$event.stopPropagation()"
+        >
+          @if (held) {
+            @for (corner of corners; track corner) {
+              <span class="vl-handle" [class]="'vl-handle--' + corner" (pointerdown)="grab($event, 'field', box, corner)"></span>
+            }
+          }
+        </div>
+      }
+      @if (studio.fieldInHand(); as field) {
+        @if (field.pageIndex === page().index && !live()) {
+          <form
+            id="field-editor"
+            class="absolute z-30 w-64 max-w-[92%] rounded-2xl border border-line bg-surface p-3 shadow-xl"
+            [style.left.%]="Math.min(55, Math.max(2, toLeftPct(field.rect)))"
+            [style.top.%]="toTopPct(field.rect) > 65 ? null : toTopPct(field.rect) + toHeightPct(field.rect) + 1.5"
+            [style.bottom.%]="toTopPct(field.rect) > 65 ? 101.5 - toTopPct(field.rect) : null"
+            (pointerdown)="$event.stopPropagation()"
+            (click)="$event.stopPropagation()"
+            (submit)="$event.preventDefault()"
+            (keydown.escape)="$event.stopPropagation(); studio.fieldHeld.set(null)"
+          >
+            <label class="block text-xs font-semibold text-ink-soft">
+              Name
+              <input
+                #nameBox
+                id="field-name"
+                class="vl-input mt-1 text-sm"
+                maxlength="100"
+                autocomplete="off"
+                [value]="shortName(field)"
+                (keydown.enter)="nameBox.blur()"
+                (change)="studio.changeField(field, { name: nameBox.value })"
+              />
+            </label>
+            <p class="mt-1 text-[0.6875rem] leading-4 text-ink-faint">Read out by screen readers, and seen when pointing at the field.</p>
+            @if (field.kind === 'text') {
+              <label class="mt-2 flex cursor-pointer items-center gap-2 text-sm text-ink-soft">
+                <input #linesBox type="checkbox" class="h-4 w-4 accent-accent" [checked]="field.multiline" (change)="studio.changeField(field, { multiline: linesBox.checked })" />
+                Takes several lines
+              </label>
+            }
+            @if (field.kind === 'choice' && plainOptions(field)) {
+              <label class="mt-2 block text-xs font-semibold text-ink-soft">
+                Choices, one to a line
+                <textarea #optionsBox id="field-options" rows="4" class="vl-input mt-1 resize-none text-sm" [value]="optionsOf(field)" (change)="setOptions(field, optionsBox.value)"></textarea>
+              </label>
+            }
+            <div class="mt-2 flex items-center justify-between">
+              <button type="button" class="vl-icon-btn h-7 w-7 hover:text-danger" (click)="studio.deleteField(field)" title="Delete field" aria-label="Delete field">
+                <vl-icon name="delete" [size]="16" />
+              </button>
+              <button type="button" class="vl-btn-primary py-1 text-xs" (click)="studio.fieldHeld.set(null)">Done</button>
+            </div>
+          </form>
+        }
+      }
+    }
+
     <!-- What a crop would keep, with the rest in shade -->
     @if (crop(); as box) {
       <div class="pointer-events-none absolute inset-0 overflow-hidden">
@@ -344,7 +419,7 @@ const NOTE_TITLES: Record<string, string> = { Highlight: 'Highlight', Underline:
       <div
         class="pointer-events-none absolute rounded-[2px]"
         [class]="
-          studio.activeTool() === 'crop'
+          studio.activeTool() === 'crop' || studio.activeTool() === 'field'
             ? 'border-2 border-accent'
             : studio.activeTool() === 'blackout'
             ? 'border-2 border-danger bg-ink/60'
@@ -456,12 +531,12 @@ export class PageViewComponent {
   protected dragStart: [number, number] | null = null;
   protected readonly dragRect = signal<PdfRect | null>(null);
 
-  protected readonly drawing = computed(() => ['blackout', 'erase', 'crop'].includes(this.studio.activeTool()));
+  protected readonly drawing = computed(() => ['blackout', 'erase', 'crop', 'field'].includes(this.studio.activeTool()));
   protected readonly crop = computed(() => {
     const box = this.studio.cropBox();
     return box?.pageIndex === this.page().index ? { id: 'crop', rect: box.rect } : null;
   });
-  protected readonly wordsSelectable = computed(() => !['text', 'sign', 'crop'].includes(this.studio.activeTool()));
+  protected readonly wordsSelectable = computed(() => !['text', 'sign', 'crop', 'field'].includes(this.studio.activeTool()));
   protected readonly matchesStageable = computed(() => !this.studio.findOpen() && (['blackout', 'erase', 'search'].includes(this.studio.activeTool())));
   protected readonly draft = computed(() => {
     const draft = this.studio.textDraft();
@@ -491,7 +566,7 @@ export class PageViewComponent {
   protected readonly corners = ['nw', 'ne', 'sw', 'se'] as const;
 
   /** Something staged that the pointer has hold of, and where it would be put if let go now. */
-  protected held: { kind: 'mark' | 'text' | 'signature' | 'crop'; id: string; rect: PdfRect; from: [number, number]; corner: Corner | null } | null = null;
+  protected held: { kind: 'mark' | 'text' | 'signature' | 'crop' | 'field'; id: string; rect: PdfRect; from: [number, number]; corner: Corner | null } | null = null;
   protected readonly live = signal<{ id: string; rect: PdfRect } | null>(null);
   /** The click that follows a drag, or one that only lets go of what was selected, is not for the page. */
   private spent = false;
@@ -563,14 +638,15 @@ export class PageViewComponent {
 
   protected grab(
     event: PointerEvent,
-    kind: 'mark' | 'text' | 'signature' | 'crop',
+    kind: 'mark' | 'text' | 'signature' | 'crop' | 'field',
     item: RedactionMark | TextEditItem | SignatureItem | { id: string; rect: PdfRect },
     corner: Corner | null = null
   ): void {
     event.stopPropagation();
     this.spent = false;
     if (event.button !== 0 || this.studio.busy() || (event.target as Element).closest('button')) return;
-    if (kind !== 'crop') this.studio.select(kind, item.id);
+    if (kind === 'field') this.studio.fieldHeld.set({ pageIndex: this.page().index, index: Number(item.id.slice(6)) });
+    else if (kind !== 'crop') this.studio.select(kind, item.id);
     const from = this.clientToPdfPoint(event);
     if (!from || ('textRects' in item && item.textRects?.length)) return;
     this.held = { kind, id: item.id, rect: item.rect, from, corner };
@@ -630,10 +706,16 @@ export class PageViewComponent {
     this.spent = (tool === 'sign' && this.studio.selectedSignatureId() !== null) || this.studio.textDraft() !== null;
     this.studio.finishText();
     this.studio.select(null);
+    if (this.studio.fieldHeld()) {
+      // What is being typed about it is taken in first. This click only puts it down.
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      this.studio.fieldHeld.set(null);
+      return;
+    }
 
     if (this.drawing()) {
       // On words, the browser selects them. A finger draws, and selects by being held down.
-      if (tool !== 'crop' && event.pointerType !== 'touch' && !event.shiftKey && this.onWords(pt)) return;
+      if (tool !== 'crop' && tool !== 'field' && event.pointerType !== 'touch' && !event.shiftKey && this.onWords(pt)) return;
       event.stopPropagation();
       document.getSelection()?.removeAllRanges();
       this.dragStart = pt;
@@ -721,9 +803,16 @@ export class PageViewComponent {
   protected onStagePointerUp(event: PointerEvent): void {
     if (this.held) {
       const live = this.live();
+      const field = this.held.kind === 'field' ? this.studio.fieldInHand() : null;
+      if (live && field) {
+        this.held = null;
+        // Shown where it was put until the file has it there.
+        void this.studio.changeField(field, { rect: live.rect }).then(() => this.live.set(null));
+        return;
+      }
       if (live) {
         if (this.held.kind === 'crop') this.studio.cropBox.set({ pageIndex: this.page().index, rect: live.rect });
-        else this.studio.place(this.held.kind, live.id, live.rect);
+        else if (this.held.kind !== 'field') this.studio.place(this.held.kind, live.id, live.rect);
         this.spent = true;
       }
       this.held = null;
@@ -740,6 +829,10 @@ export class PageViewComponent {
       /* ignore */
     }
     if (!rect) return;
+    if (this.studio.activeTool() === 'field') {
+      void this.studio.addField(this.page().index, this.fieldBox(rect));
+      return;
+    }
     if (rect[2] - rect[0] < 5 || rect[3] - rect[1] < 5) return;
     if (this.studio.activeTool() === 'crop') {
       const { index, width, height } = this.page();
@@ -748,6 +841,37 @@ export class PageViewComponent {
     }
     const mode = this.studio.activeTool() === 'erase' ? 'erase' : 'blackout';
     this.studio.addRedaction(rect, mode, { source: 'manual', pageIndex: this.page().index });
+  }
+
+  /** The box drawn for a field, or for a click one of the usual size. */
+  private fieldBox([x0, y0, x1, y1]: PdfRect): PdfRect {
+    const { width, height } = this.page();
+    const tick = this.studio.fieldKind() === 'checkbox';
+    const clicked = x1 - x0 < 5 || y1 - y0 < 5;
+    let [w, h] = clicked ? [tick ? 14 : Math.min(180, width * 0.5), tick ? 14 : 20] : [x1 - x0, Math.max(10, y1 - y0)];
+    // A tick box is square.
+    if (tick) w = h = Math.max(8, Math.min(w, h));
+    const x = Math.max(0, Math.min(width - w, clicked && tick ? x0 - w / 2 : x0));
+    const y = Math.max(0, Math.min(height - h, clicked ? y0 - h / 2 : y0));
+    return [x, y, x + w, y + h];
+  }
+
+  /** The last part of a field's name: what comes before is that of a group it is in. */
+  protected shortName(field: FormField): string {
+    return field.name.split('.').at(-1)!;
+  }
+
+  protected optionsOf(field: FormField): string {
+    return field.options.map((o) => o.label).join('\n');
+  }
+
+  /** Whether the choices can be written anew: not where each stands for a code that is not seen here. */
+  protected plainOptions(field: FormField): boolean {
+    return field.options.every((o) => o.label === o.value);
+  }
+
+  protected setOptions(field: FormField, typed: string): void {
+    void this.studio.changeField(field, { options: typed.split('\n') });
   }
 
   protected openLineEditor(line: PageTextLine, event: MouseEvent): void {

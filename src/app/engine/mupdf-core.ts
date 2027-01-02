@@ -4,6 +4,7 @@ import {
   DocumentSummary,
   FormField,
   MarkupKind,
+  NewFieldKind,
   PageNote,
   PageImageBlock,
   PageInfo,
@@ -31,6 +32,7 @@ import {
 } from './pdf-models';
 
 import { compressed } from './compress';
+import { FieldChange, addField, changeField, deleteField } from './form-build';
 import { copyPages, leaveForm } from './page-copy';
 import { OutlineEdit, editOutline, isCropped, lettersOutside, settleEdge, showWhole, stripOutside } from './page-crop';
 import { entry, listOf, setAnnots } from './pdf-objects';
@@ -1145,6 +1147,18 @@ export class MuPdfCore {
       const bytes = this.commitAndReload(doc);
       return { summary: this.getSummary(), bytes };
     });
+  }
+
+  addField(pageIndex: number, kind: NewFieldKind, rect: PdfRect): EngineState {
+    return this.edit((doc) => addField(this.mupdf, doc, pageIndex, kind, normalizeRect(rect)));
+  }
+
+  changeField(pageIndex: number, index: number, name: string, change: FieldChange): EngineState {
+    return this.edit((doc) => changeField(this.mupdf, doc, pageIndex, index, name, change));
+  }
+
+  deleteField(pageIndex: number, index: number, name: string): EngineState {
+    return this.edit((doc) => deleteField(doc, pageIndex, index, name));
   }
 
   editOutline(edit: OutlineEdit): EngineState {
