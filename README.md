@@ -19,7 +19,9 @@ A PDF reader, editor and redaction tool that runs entirely in the browser, built
 - **Save.** In Chrome and Edge on a computer, Ctrl+S saves to the file that was opened. Vellum asks first if that would write over the unredacted original, take off a password, or undo a change made by something else. Export always makes a copy, and is what other browsers have.
 - **Recovery.** If the window closes or the device stops before work is saved, Vellum offers it again next time.
 - **Works offline, and installs.** After the first visit it opens with no connection. Installed from the browser, it has its own window, and can be chosen to open PDFs from the computer's files.
-- **Pages.** Drag to reorder, rotate, duplicate, insert blank, merge another PDF. Select several to move, download or delete together.
+- **Pages.** Drag to reorder, rotate, duplicate, insert blank. Select several to move, download, save as pictures or delete together. A page that is copied, downloaded or joined to another document keeps its comments, links and form fields.
+- **Join files and turn pictures into PDFs.** Open, add or drop several PDFs and pictures at once (JPG, PNG, HEIC, WebP, AVIF, GIF and BMP). They are put together in the order of their names, as one step to undo. A photo is shown the right way up and kept as it was taken, without the place, time and phone it records.
+- **Export another way.** A smaller PDF, at one of two sizes, each worked out and shown before it is downloaded. Or pages as JPG or PNG, for a screen or for print, several of them in a ZIP.
 - **Metadata.** See and edit the document's details, and scrub them with XMP, comments, form fields (flattened, so what they show stays), bookmarks, attachments and scripts.
 - **A check after every redaction.** The stripped file is saved and reopened before any box is drawn, and each marked region is read again for text. The finished file's hidden data (details, bookmarks, comments, fields, tags) is then searched for the redacted words. Export stops the first time if either finds something. The panel shows the file's SHA-256.
 
@@ -37,6 +39,9 @@ A PDF reader, editor and redaction tool that runs entirely in the browser, built
 - **Forms that calculate do not.** Scripts in a form are not run, so totals must be typed in.
 - **A signature here is a picture**, not a digital certificate. Changing a PDF that has a digital signature makes that signature invalid, as it should. Signing or typing over a field that has a coloured background fixes that field as it is.
 - **Redacted pages lose their picture descriptions**, since those can repeat redacted words.
+- **A smaller PDF is smaller by its pictures.** They are brought down to the detail that shows at their size on the page. A file that is mostly words has little to save, and Vellum says so. Black and white scans and pictures in printing inks are left as they are.
+- **Joined files bring their pages, not their bookmarks.** Only those of the first PDF are kept, and not when a picture comes before it. A form field whose name is taken is given another.
+- **HEIC photos need a connection the first time** in browsers that cannot read them (all but Safari), for about 2 MB. HEIC, WebP, AVIF, GIF and BMP pictures are turned into JPEGs; an animation gives its first picture.
 - **Undo keeps the earlier versions in memory** until the document is closed. They are never part of the exported file.
 - **An unlocked PDF is exported unlocked.** Vellum does not put the password back.
 - **Copied text comes line by line**, in the order the file keeps it, which in some files is not the order it is read in.
@@ -63,4 +68,4 @@ npm test         # the PDF engine's tests, against MuPDF itself
 npm run build    # production build in dist/vellum
 ```
 
-> **Licensing note:** Vellum uses [`mupdf`](https://www.npmjs.com/package/mupdf) (AGPL-3.0-or-later).
+> **Licensing note:** Vellum uses [`mupdf`](https://www.npmjs.com/package/mupdf) (AGPL-3.0-or-later). HEIC photos are read by [`libheif-js`](https://www.npmjs.com/package/libheif-js) (LGPL-3.0), served unchanged as a file of its own in `/heif` with its licence.

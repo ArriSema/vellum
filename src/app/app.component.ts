@@ -1,15 +1,16 @@
 import { ChangeDetectionStrategy, Component, ElementRef, HostListener, computed, effect, inject, signal, viewChild } from '@angular/core';
-import { canPickFiles, droppedHandle, onLaunchedWith, pickPdf } from './engine/file-access';
+import { FileHandle, canPickFiles, droppedHandle, onLaunchedWith, pickFiles } from './engine/file-access';
 import { PdfStudioService } from './engine/pdf-worker.service';
+import { ACCEPTED } from './engine/source-files';
 import { RecoveryService } from './engine/recovery.service';
 import { AppInstallService } from './ui/app-install.service';
 import { IconComponent } from './ui/icon/icon.component';
 import { LogoComponent } from './ui/logo.component';
 import { ThemeService } from './ui/theme.service';
 import { ToastHostComponent } from './ui/toast-host.component';
-import { ToastService } from './ui/toast.service';
 import { NotesPanelComponent } from './editor/notes-panel.component';
 import { SignatureDialogComponent } from './editor/signature-dialog.component';
+import { ExportDialogComponent } from './workspace/export-dialog.component';
 import { MetadataPanelComponent } from './workspace/metadata-panel.component';
 import { PageOrganizerComponent } from './workspace/page-organizer.component';
 import { PageRailComponent } from './workspace/page-rail.component';
@@ -33,6 +34,7 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
     NotesPanelComponent,
     QueuePanelComponent,
     SignatureDialogComponent,
+    ExportDialogComponent,
     ToastHostComponent
   ],
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -43,18 +45,20 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
       (dragleave)="onDragLeave($event)"
       (drop)="onDrop($event)"
     >
-      <!-- Hidden file inputs for opening & merging PDFs -->
+      <!-- Hidden file inputs for opening and adding files -->
       <input
         #openFileInput
         type="file"
-        accept="application/pdf,.pdf"
+        multiple
+        [accept]="accepted"
         class="hidden"
         (change)="onOpenFileSelected($event)"
       />
       <input
         #mergeFileInput
         type="file"
-        accept="application/pdf,.pdf"
+        multiple
+        [accept]="accepted"
         class="hidden"
         (change)="onMergeFileSelected($event)"
       />
@@ -107,7 +111,7 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
               </div>
 
               <p class="mt-3 text-xs text-ink-faint">
-                Or drop a PDF anywhere in this window
+                Pictures too, and several files at once: they are put together as one PDF. You can also drop them anywhere here.
               </p>
 
               @if (recovery.left().length > 0) {
@@ -185,7 +189,7 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
                     <div>
                       <h2 class="font-display text-sm font-semibold text-ink">Pages and metadata</h2>
                       <p class="mt-0.5 text-xs leading-5 text-ink-soft">
-                        Reorder, rotate, merge or delete pages, and scrub author details, comments, bookmarks and attachments.
+                        Join PDFs and photos, reorder, rotate or delete pages, and scrub author details, comments, bookmarks and attachments.
                       </p>
                     </div>
                   </div>
@@ -262,8 +266,8 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
           class="pointer-events-none fixed inset-3 z-50 flex flex-col items-center justify-center rounded-3xl border-2 border-dashed border-accent bg-accent-soft/90 backdrop-blur-sm"
         >
           <vl-icon name="upload_file" [size]="40" class="text-accent" />
-          <p class="mt-3 font-display text-xl font-bold text-accent">Drop the PDF to open it</p>
-          <p class="mt-1 text-sm text-ink-soft">It stays on this device</p>
+          <p class="mt-3 font-display text-xl font-bold text-accent">{{ studio.activeTool() === 'pages' && studio.hasDocument() ? 'Drop to add to the end' : 'Drop to open' }}</p>
+          <p class="mt-1 text-sm text-ink-soft">PDFs and pictures. They stay on this device.</p>
         </div>
       }
 
@@ -275,7 +279,7 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
         >
           <span class="h-2.5 w-2.5 rounded-full bg-accent"></span>
           <span>{{ studio.busyLabel() || 'Working…' }}</span>
-          @if (studio.reading()) {
+          @if (studio.stoppable()) {
             <button type="button" class="font-semibold text-accent" (click)="studio.stopReading()">Stop</button>
           }
         </div>
@@ -320,6 +324,7 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
       </dialog>
 
       <vl-signature-dialog />
+      <vl-export-dialog />
 
       <!-- A PDF that needs a password -->
       <dialog #passwordDialog class="vl-dialog" aria-labelledby="password-title" (close)="studio.locked.set(null); passwordBox.value = ''">
@@ -357,6 +362,7 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
 })
 export class AppComponent {
   protected readonly studio = inject(PdfStudioService);
+  protected readonly accepted = ACCEPTED;
   // Ensure ThemeService initializes immediately on app bootstrap
   private readonly _theme = inject(ThemeService);
 
@@ -366,7 +372,6 @@ export class AppComponent {
   private readonly openFileInput = viewChild<ElementRef<HTMLInputElement>>('openFileInput');
   private readonly mergeFileInput = viewChild<ElementRef<HTMLInputElement>>('mergeFileInput');
   private readonly leaveDialog = viewChild.required<ElementRef<HTMLDialogElement>>('leaveDialog');
-  private readonly toast = inject(ToastService);
   private afterLeaving: (() => void) | null = null;
   protected readonly draggingFile = signal(false);
 
@@ -423,8 +428,9 @@ export class AppComponent {
       this.openFileInput()?.nativeElement.click();
       return;
     }
-    const handle = await pickPdf().catch(() => null);
-    if (handle) this.leaveThen(() => void this.studio.openHandle(handle));
+    const handles = await pickFiles().catch(() => []);
+    if (handles.length === 1) this.leaveThen(() => void this.studio.openHandle(handles[0]));
+    else if (handles.length > 1) this.openAll(await Promise.all(handles.map((h) => h.getFile())));
   }
 
   protected triggerMergeFile(): void {
@@ -462,20 +468,20 @@ export class AppComponent {
 
   protected onOpenFileSelected(event: Event): void {
     const input = event.target as HTMLInputElement;
-    const file = input.files?.[0];
+    const files = [...(input.files ?? [])];
     input.value = '';
-    if (file) {
-      this.leaveThen(() => void this.studio.openFile(file));
-    }
+    this.openAll(files);
   }
 
   protected onMergeFileSelected(event: Event): void {
     const input = event.target as HTMLInputElement;
-    const file = input.files?.[0];
+    const files = [...(input.files ?? [])];
     input.value = '';
-    if (file) {
-      void this.studio.mergePdfFile(file);
-    }
+    void this.studio.addFiles(files);
+  }
+
+  private openAll(files: File[], handle: FileHandle | null = null): void {
+    if (files.length > 0) this.leaveThen(() => void this.studio.openFiles(files, handle));
   }
 
   protected onDragOver(event: DragEvent): void {
@@ -494,13 +500,10 @@ export class AppComponent {
   protected async onDrop(event: DragEvent): Promise<void> {
     event.preventDefault();
     this.draggingFile.set(false);
-    const file = event.dataTransfer?.files?.[0];
+    const files = [...(event.dataTransfer?.files ?? [])];
     const handle = await droppedHandle(event);
-    if (file && (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf'))) {
-      this.leaveThen(() => void this.studio.openFile(file, undefined, handle));
-    } else if (file) {
-      this.toast.show('Only PDF files can be opened.', 'danger');
-    }
+    if (this.studio.hasDocument() && this.studio.activeTool() === 'pages') void this.studio.addFiles(files);
+    else this.openAll(files, files.length === 1 ? handle : null);
   }
 
   @HostListener('window:keydown', ['$event'])

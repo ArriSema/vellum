@@ -17,9 +17,11 @@ import {
   RedactionMark,
   RedactionMode,
   SanitizeOptions,
+  PictureFormat,
   ScanLine,
   SearchMatch,
   SignatureItem,
+  SourceFile,
   TextSpan,
   TextDraft,
   TextEditItem,
@@ -27,6 +29,7 @@ import {
   VerificationReport
 } from './pdf-models';
 import { FileHandle } from './file-access';
+import { inOrder, kindOf, sourceOf } from './source-files';
 import { moveTogether } from './page-order';
 import { TextReader, startReader } from '../reader/ocr';
 import { rotateRect } from './rotate-rect';
@@ -80,6 +83,8 @@ export class PdfStudioService {
   private readonly keptBytes = signal<Uint8Array | null>(null);
   /** Whether a redaction has been applied to this document (it names the exported file). */
   private readonly redacted = signal(false);
+  /** Whether it was made here, of pictures or several files, and so is not an edited copy of anything. */
+  private readonly made = signal(false);
   private searchRun = 0;
   /** Fields being written to the file, and the change under way: see fillField. */
   private filling: Promise<void> = Promise.resolve();
@@ -178,6 +183,10 @@ export class PdfStudioService {
   /** Whether the offer to read them has been put away, for this document. */
   readonly picturesDismissed = signal(false);
   readonly reading = signal(false);
+  /** Whether what is under way can be stopped between two pages. */
+  readonly stoppable = signal(false);
+  /** The other ways to export, while they are open, and the pages chosen for them. */
+  readonly exporting = signal<{ kind: 'smaller' | 'pictures'; pages: number[] } | null>(null);
   /** The pages whose words lie sideways or upside down, and whether the offer to turn them has been put away. */
   readonly turned = signal<PageTurn[]>([]);
   readonly turnedDismissed = signal(false);
@@ -275,10 +284,29 @@ export class PdfStudioService {
   /** Opens a file that can later be saved to. */
   async openHandle(handle: FileHandle): Promise<void> {
     try {
-      await this.openFile(await handle.getFile(), undefined, handle);
+      await this.openFiles([await handle.getFile()], handle);
     } catch {
       this.toast.show('That file could not be opened.', 'danger');
     }
+  }
+
+  /** Opens a PDF, or makes one of pictures, or of several files together. */
+  async openFiles(files: File[], handle: FileHandle | null = null): Promise<void> {
+    if (files.length === 0) return;
+    if (files.length === 1 && kindOf(new Uint8Array(await files[0].slice(0, 1024).arrayBuffer())) === 'pdf') return this.openFile(files[0], undefined, handle);
+    await this.settle();
+    await this.attempt(files.length === 1 ? `Opening ${files[0].name}…` : `Putting ${files.length} files together…`, async () => {
+      const sources = await this.sourcesOf(files);
+      const res = await this.callWorker<EngineResult>({ type: 'combineFiles', files: sources });
+      const base = sources[0].name.replace(/\.[^.]+$/, '');
+      this.resetSessionState(files.length === 1 ? `${base}.pdf` : `${base}-and-others.pdf`, res.bytes, res.summary);
+      // There is no such file yet.
+      this.keptBytes.set(null);
+      this.made.set(true);
+      if (files.length > 1) {
+        this.toast.show(`Put ${files.length} files together, in the order of their names. Drag the pages in Pages to change it.`, 'success', 6000);
+      }
+    });
   }
 
   async openFile(file: File, password?: string, handle: FileHandle | null = null): Promise<void> {
@@ -752,13 +780,30 @@ export class PdfStudioService {
     });
   }
 
-  async mergePdfFile(file: File): Promise<void> {
-    await this.change(`Merging ${file.name}…`, async () => {
-      const otherBytes = new Uint8Array(await file.arrayBuffer());
-      const res = await this.callWorker<EngineResult & { addedPages: number }>({ type: 'mergePdf', otherBytes });
+  /** Adds PDFs and pictures at the end, in the order of their names. */
+  async addFiles(files: File[]): Promise<void> {
+    if (files.length === 0) return;
+    await this.change(files.length === 1 ? `Adding ${files[0].name}…` : `Adding ${files.length} files…`, async () => {
+      const first = this.pages().length;
+      const res = await this.callWorker<EngineResult & { addedPages: number }>({ type: 'addFiles', files: await this.sourcesOf(files) });
       this.accept(res, true);
-      this.toast.show(`Added ${res.addedPages} ${res.addedPages === 1 ? 'page' : 'pages'} from ${file.name}.`, 'success');
+      this.selectPage(first);
+      const from = files.length === 1 ? files[0].name : `${files.length} files, in the order of their names`;
+      this.toast.show(`Added ${res.addedPages} ${res.addedPages === 1 ? 'page' : 'pages'} from ${from}.`, 'success', 5000);
     });
+  }
+
+  private async sourcesOf(files: File[]): Promise<SourceFile[]> {
+    const sources: SourceFile[] = [];
+    for (const file of inOrder(files)) {
+      sources.push(
+        await sourceOf(file, (bytes) => {
+          this.busyLabel.set(`Reading ${file.name}…`);
+          return this.callWorker<Uint8Array>({ type: 'heicToJpeg', bytes });
+        })
+      );
+    }
+    return sources;
   }
 
   async extractPages(pages: number[]): Promise<void> {
@@ -771,7 +816,7 @@ export class PdfStudioService {
     await this.attempt(one ? `Extracting page ${pages[0] + 1}…` : 'Extracting pages…', async () => {
       const pageIndices = [...pages].sort((a, b) => a - b);
       const bytes = await this.callWorker<Uint8Array>({ type: 'extractPages', pageIndices });
-      const base = (this.filename() ?? 'document.pdf').replace(/\.pdf$/i, '');
+      const base = this.baseName();
       this.triggerDownload(new Uint8Array(bytes), `${base}-${one ? `page-${pages[0] + 1}` : `${pages.length}-pages`}.pdf`);
       this.toast.show(one ? `Downloaded page ${pages[0] + 1}.` : `Downloaded ${pages.length} pages as one PDF.`, 'success');
     });
@@ -1082,6 +1127,7 @@ export class PdfStudioService {
     this.stopping = false;
     await this.change('Getting ready to read…', async () => {
       this.reading.set(true);
+      this.stoppable.set(true);
       let reader: TextReader | null = null;
       try {
         reader = await startReader().catch(() => {
@@ -1116,6 +1162,7 @@ export class PdfStudioService {
         }
       } finally {
         this.reading.set(false);
+        this.stoppable.set(false);
         void reader?.close();
       }
     });
@@ -1131,11 +1178,78 @@ export class PdfStudioService {
     if (!this.hasDocument() || this.busy()) return;
     const bytes = await this.finished();
     if (!bytes) return;
-    const base = (this.filename() ?? 'document.pdf').replace(/\.pdf$/i, '');
-    const outName = `${base}-${this.redacted() ? 'redacted' : 'edited'}.pdf`;
+    const base = this.baseName();
+    const outName = `${base}${this.redacted() ? '-redacted' : this.made() ? '' : '-edited'}.pdf`;
     this.triggerDownload(bytes, outName);
     this.keptBytes.set(bytes);
     this.toast.show(`Exported ${outName}`, 'success');
+  }
+
+  /** The document as it stands, and how large it is. */
+  current(): Uint8Array | null {
+    return this.currentBytes();
+  }
+  readonly size = computed(() => this.currentBytes()?.length ?? 0);
+
+  /** Opens the other ways to export, for some pages if any are given. */
+  async exportOtherwise(kind: 'smaller' | 'pictures' = 'smaller', pages: number[] = []): Promise<void> {
+    await this.settle();
+    if (this.hasDocument() && !this.busy()) this.exporting.set({ kind, pages: [...pages].sort((a, b) => a - b) });
+  }
+
+  downloadSmaller(bytes: Uint8Array): void {
+    const name = `${this.baseName()}-smaller.pdf`;
+    this.triggerDownload(bytes, name);
+    this.toast.show(`Exported ${name}. The document open here is as it was.`, 'success', 5000);
+  }
+
+  /** Downloads pages as pictures: one as it is, several in a ZIP. */
+  async exportPictures(pages: number[], format: PictureFormat, dpi: number): Promise<void> {
+    await this.settle();
+    if (this.pendingCount() > 0) return;
+    this.stopping = false;
+    await this.attempt('Drawing the pages…', async () => {
+      const base = this.baseName();
+      const digits = String(this.pages().length).length;
+      const nameOf = (page: number) => `${base}-page-${String(page + 1).padStart(digits, '0')}.${format}`;
+      const draw = (pageIndex: number) => this.callWorker<Uint8Array>({ type: 'renderPicture', pageIndex, dpi, format });
+      if (pages.length === 1) {
+        this.triggerDownload(await draw(pages[0]), nameOf(pages[0]), format === 'png' ? 'image/png' : 'image/jpeg');
+        this.toast.show(`Exported ${nameOf(pages[0])}`, 'success');
+        return;
+      }
+      this.stoppable.set(true);
+      try {
+        const { Zip, ZipPassThrough } = await import('fflate');
+        const parts: Blob[] = [];
+        const zip = new Zip((err, chunk) => {
+          if (err) throw err;
+          // Handed to the browser as it comes, which can keep it on disk.
+          parts.push(new Blob([new Uint8Array(chunk)]));
+        });
+        for (const [i, page] of pages.entries()) {
+          if (this.stopping) {
+            this.toast.show('Stopped. Nothing was exported.', 'info');
+            return;
+          }
+          this.busyLabel.set(`Drawing page ${page + 1} (${i + 1} of ${pages.length})`);
+          // Pictures are squeezed already.
+          const entry = new ZipPassThrough(nameOf(page));
+          zip.add(entry);
+          entry.push(await draw(page), true);
+        }
+        zip.end();
+        const name = `${base}-pages.zip`;
+        this.triggerDownload(new Blob(parts), name, 'application/zip');
+        this.toast.show(`Exported ${pages.length} pictures in ${name}`, 'success');
+      } finally {
+        this.stoppable.set(false);
+      }
+    });
+  }
+
+  private baseName(): string {
+    return (this.filename() ?? 'document.pdf').replace(/\.pdf$/i, '');
   }
 
   /** Opens the browser's own print window on the document as it stands. */
@@ -1324,6 +1438,7 @@ export class PdfStudioService {
     this.lastModified = 0;
     this.redactionSaved = false;
     this.unlocked.set(false);
+    this.made.set(false);
     this.picturesDismissed.set(false);
     this.turnedDismissed.set(false);
     this.redacted.set(false);
@@ -1341,8 +1456,8 @@ export class PdfStudioService {
     this.redoStack.set([]);
   }
 
-  private triggerDownload(bytes: Uint8Array, filename: string): void {
-    const blob = new Blob([new Uint8Array(bytes)], { type: 'application/pdf' });
+  private triggerDownload(content: Uint8Array | Blob, filename: string, type = 'application/pdf'): void {
+    const blob = new Blob([content instanceof Blob ? content : new Uint8Array(content)], { type });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;

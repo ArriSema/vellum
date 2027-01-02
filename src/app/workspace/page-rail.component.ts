@@ -131,7 +131,7 @@ import { IconComponent } from '../ui/icon/icon.component';
             (click)="mergeRequested.emit()"
           >
             <vl-icon name="library_add" [size]="16" />
-            <span>Merge PDF</span>
+            <span>Add files</span>
           </button>
         </div>
       }

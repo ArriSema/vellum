@@ -27,6 +27,10 @@ import { IconComponent } from '../ui/icon/icon.component';
               <vl-icon name="download" [size]="16" />
               <span>Download</span>
             </button>
+            <button type="button" class="vl-btn-secondary text-xs" [disabled]="studio.busy()" (click)="studio.exportOtherwise('pictures', chosen())">
+              <vl-icon name="image" [size]="16" />
+              <span>As pictures</span>
+            </button>
             <button
               type="button"
               id="btn-delete-selected"
@@ -53,9 +57,10 @@ import { IconComponent } from '../ui/icon/icon.component';
             class="vl-btn-secondary text-xs"
             [disabled]="studio.busy()"
             (click)="mergeRequested.emit()"
+            title="Add PDFs or pictures at the end"
           >
             <vl-icon name="library_add" [size]="16" />
-            <span>Merge PDF</span>
+            <span>Add files</span>
           </button>
           <button
             type="button"

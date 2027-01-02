@@ -187,7 +187,7 @@ describe('MuPdfCore — True Redaction & PDF Editing Engine', () => {
 
     // Extract page 0 and merge it back -> 5 pages
     const extractedBytes = core.extractPages([0]);
-    const merged = core.mergePdfBytes(extractedBytes);
+    const merged = core.addFiles([{ name: 'one.pdf', kind: 'pdf', bytes: extractedBytes }]);
     expect(merged.addedPages).toBe(1);
     expect(merged.summary.pageCount).toBe(5);
 
@@ -419,7 +419,7 @@ describe('documents and pages', () => {
     const locked = new Uint8Array(open(pdf(line(700, 'locked'))).saveToBuffer('encrypt=aes-256,user-password=a,owner-password=b').asUint8Array());
     const core = load(pdf(line(700, 'first')));
     expect(() => core.loadBytes(locked)).toThrow(/password/);
-    expect(() => core.mergePdfBytes(locked)).toThrow(/password/);
+    expect(() => core.addFiles([{ name: 'locked.pdf', kind: 'pdf', bytes: locked }])).toThrow(/password/);
     expect(core.extractPageText(0)).toContain('first');
   });
 

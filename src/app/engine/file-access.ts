@@ -4,7 +4,7 @@ export interface FileHandle extends FileSystemFileHandle {
 }
 
 interface FileAccessWindow {
-  showOpenFilePicker?(options: { types: { description: string; accept: Record<string, string[]> }[] }): Promise<FileHandle[]>;
+  showOpenFilePicker?(options: { multiple: boolean; types: { description: string; accept: Record<string, string[]> }[] }): Promise<FileHandle[]>;
   launchQueue?: { setConsumer(consumer: (params: { files: FileHandle[] }) => void): void };
 }
 
@@ -12,13 +12,17 @@ const access = () => window as unknown as FileAccessWindow;
 
 export const canPickFiles = (): boolean => !!access().showOpenFilePicker;
 
-/** Asks for a PDF, in a way that lets it be saved to later. Null if none was chosen. */
-export async function pickPdf(): Promise<FileHandle | null> {
+const PICTURES = { 'image/*': ['.jpg', '.jpeg', '.png', '.heic', '.heif', '.webp', '.avif', '.gif', '.bmp'] };
+
+/** Asks for PDFs or pictures, in a way that lets a PDF be saved to later. None if none were chosen. */
+export async function pickFiles(): Promise<FileHandle[]> {
   try {
-    const [handle] = await access().showOpenFilePicker!({ types: [{ description: 'PDF', accept: { 'application/pdf': ['.pdf'] } }] });
-    return handle ?? null;
+    return await access().showOpenFilePicker!({
+      multiple: true,
+      types: [{ description: 'PDFs and pictures', accept: { 'application/pdf': ['.pdf'], ...PICTURES } }]
+    });
   } catch (err) {
-    if ((err as Error).name === 'AbortError') return null;
+    if ((err as Error).name === 'AbortError') return [];
     throw err;
   }
 }

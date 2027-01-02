@@ -214,6 +214,18 @@ const THEME_LABELS = { system: 'Theme: as the device', light: 'Theme: light', da
               <vl-icon name="download" [size]="16" />
               <span class="sr-only whitespace-nowrap sm:not-sr-only">Export PDF</span>
             </button>
+            <button
+              type="button"
+              id="btn-export-otherwise"
+              class="vl-round-btn h-8 w-8 px-0"
+              [disabled]="studio.busy()"
+              (click)="studio.exportOtherwise()"
+              title="A smaller PDF, or the pages as pictures"
+              aria-label="Export another way"
+              aria-haspopup="dialog"
+            >
+              <vl-icon name="more_vert" [size]="16" />
+            </button>
           }
 
           <button

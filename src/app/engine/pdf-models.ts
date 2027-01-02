@@ -25,6 +25,18 @@ export interface PageInfo {
   rotation: number;
 }
 
+/** A file to be made part of a document. Pictures are JPEG or PNG: others are turned into one of those first. */
+export interface SourceFile {
+  name: string;
+  kind: 'pdf' | 'picture';
+  bytes: Uint8Array;
+}
+
+export type PictureFormat = 'jpg' | 'png';
+
+/** How much smaller to make a PDF: so that it still prints well, or as small as it will go. */
+export type SmallerLevel = 'good' | 'least';
+
 /** A page whose words do not run across it, and how far to turn it (degrees clockwise) so that they do. */
 export interface PageTurn {
   pageIndex: number;

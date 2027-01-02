@@ -24,6 +24,8 @@
     "@angular/forms": "^20.3.16",
     "@angular/platform-browser": "^20.3.16",
     "@angular/service-worker": "^20.3.36",
+    "fflate": "^0.8.4",
+    "libheif-js": "^1.23.7",
     "mupdf": "^1.28.6",
     "rxjs": "^7.8.2",
     "tesseract.js": "^7.0.0",

@@ -68,6 +68,11 @@
                 "output": "ocr"
               },
               {
+                "glob": "@(libheif-bundle.mjs|LICENSE)",
+                "input": "node_modules/libheif-js/libheif-wasm",
+                "output": "heif"
+              },
+              {
                 "glob": "LICENSE",
                 "input": "node_modules/@fontsource-variable/roboto",
                 "output": "licences/roboto"

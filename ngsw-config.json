@@ -25,7 +25,8 @@
       "updateMode": "lazy",
       "resources": {
         "files": [
-          "/ocr/**"
+          "/ocr/**",
+          "/heif/**"
         ]
       }
     }

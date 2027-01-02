@@ -1,10 +1,14 @@
 /// <reference lib="webworker" />
 
+import { heicToJpeg } from './heic';
 import { MuPdfCore, MuPdfModule, PasswordError } from './mupdf-core';
 import type {
   MarkupKind,
   PageNote,
   PageTurn,
+  PictureFormat,
+  SmallerLevel,
+  SourceFile,
   PdfMetadata,
   PdfRect,
   RedactionMark,
@@ -36,7 +40,10 @@ type WorkerCommand =
   | { type: 'deletePages'; pageIndices: number[] }
   | { type: 'duplicatePage'; pageIndex: number }
   | { type: 'insertBlankPage'; afterIndex: number }
-  | { type: 'mergePdf'; otherBytes: Uint8Array; insertAt?: number }
+  | { type: 'combineFiles' | 'addFiles'; files: SourceFile[] }
+  | { type: 'renderPicture'; pageIndex: number; dpi: number; format: PictureFormat }
+  | { type: 'heicToJpeg'; bytes: Uint8Array }
+  | { type: 'compress'; bytes: Uint8Array; level: SmallerLevel }
   | { type: 'extractPages'; pageIndices: number[] }
   | { type: 'updateMetadata'; fields: Partial<Pick<PdfMetadata, 'title' | 'author' | 'subject' | 'keywords' | 'creator' | 'producer'>> }
   | { type: 'scrubMetadata'; options: SanitizeOptions }
@@ -156,8 +163,20 @@ addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
       case 'insertBlankPage':
         result = core.insertBlankPage(command.afterIndex);
         break;
-      case 'mergePdf':
-        result = core.mergePdfBytes(command.otherBytes, command.insertAt);
+      case 'combineFiles':
+        result = core.combineFiles(command.files);
+        break;
+      case 'addFiles':
+        result = core.addFiles(command.files);
+        break;
+      case 'renderPicture':
+        result = core.renderPicture(command.pageIndex, command.dpi, command.format);
+        break;
+      case 'heicToJpeg':
+        result = await heicToJpeg(core.mupdf, command.bytes);
+        break;
+      case 'compress':
+        result = core.compress(command.bytes, command.level, (done, of) => postMessage({ id, progress: done / of }));
         break;
       case 'extractPages':
         result = core.extractPages(command.pageIndices);

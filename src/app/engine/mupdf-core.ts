@@ -13,6 +13,7 @@ import {
   PagePlace,
   PageTextLine,
   PageTurn,
+  PictureFormat,
   PdfMetadata,
   PdfRect,
   RedactionMark,
@@ -20,12 +21,19 @@ import {
   ScanLine,
   SearchMatch,
   SignatureItem,
+  SmallerLevel,
+  SourceFile,
   TextEditItem,
   TextSpan,
   VerificationReport,
   hexToRgbUnit,
   rgbUnitToHex
 } from './pdf-models';
+
+import { compressed } from './compress';
+import { copyPages, leaveForm } from './page-copy';
+import { entry, listOf, setAnnots } from './pdf-objects';
+import { isJpeg, plainJpeg, uprightMatrix } from './jpeg';
 
 export type MuPdfModule = typeof MuPdfNamespace;
 
@@ -53,7 +61,7 @@ export class MuPdfCore {
   private doc: MuPdfNamespace.PDFDocument | null = null;
   private currentBytes: Uint8Array = new Uint8Array();
 
-  constructor(private readonly mupdf: MuPdfModule) {}
+  constructor(readonly mupdf: MuPdfModule) {}
 
   /**
    * Opens a PDF. One that needs a password is unlocked with it and kept unlocked from then on (`getBytes` gives the
@@ -988,6 +996,8 @@ export class MuPdfCore {
       }
       purgeAlternateText(doc, new Set(going));
       const removedPages = going.map((p) => doc.findPage(p));
+      // What was filled in on a page is kept by the form, not the page.
+      leaveForm(doc, going);
       going.forEach((p) => doc.deletePage(p));
       // Bookmarks or accessibility tags can still point at the page, which would keep all of it in the file.
       const kept = new Set(Array.from({ length: doc.countPages() }, (_, i) => doc.findPage(i).asIndirect()));
@@ -1007,7 +1017,7 @@ export class MuPdfCore {
       // so that turning or redacting either changed the other.
       const source = this.mupdf.Document.openDocument(this.commitAndReload(doc), 'application/pdf').asPDF()!;
       const target = this.requireDoc();
-      target.graftPage(pageIndex + 1, source, pageIndex);
+      copyPages(target, source, [pageIndex], pageIndex + 1);
       const bytes = this.commitAndReload(target);
       return { summary: this.getSummary(), bytes };
     });
@@ -1027,33 +1037,94 @@ export class MuPdfCore {
     });
   }
 
-  mergePdfBytes(otherBytes: Uint8Array, insertAt?: number): { summary: DocumentSummary; bytes: Uint8Array; addedPages: number } {
+  /** Starts a document from several files, or from pictures. The one open now is let go only if that works. */
+  combineFiles(files: SourceFile[]): EngineState {
+    const [first, ...rest] = files;
+    // The first PDF is carried on with, bookmarks and all. Others give only their pages.
+    const doc = first?.kind === 'pdf' ? this.openSource(first) : new this.mupdf.PDFDocument();
+    this.addSources(doc, first?.kind === 'pdf' ? rest : files);
+    const bytes = this.commitAndReload(doc);
+    return { summary: this.getSummary(), bytes };
+  }
+
+  /** Adds the pages of other PDFs, and pictures as pages of their own, at the end. */
+  addFiles(files: SourceFile[]): EngineState & { addedPages: number } {
     const doc = this.requireDoc();
     return this.atomically(() => {
-      const srcRaw = this.mupdf.Document.openDocument(new Uint8Array(otherBytes), 'application/pdf');
-      const srcPdf = srcRaw.asPDF();
-      if (!srcPdf) {
-        throw new Error('The file to merge is not a valid PDF.');
-      }
-      assertReadable(srcRaw);
-      const srcCount = srcPdf.countPages();
-      const target = insertAt !== undefined ? insertAt : doc.countPages();
-      for (let i = 0; i < srcCount; i++) {
-        doc.graftPage(target + i, srcPdf, i);
-      }
+      const before = doc.countPages();
+      this.addSources(doc, files);
       const bytes = this.commitAndReload(doc);
-      return { summary: this.getSummary(), bytes, addedPages: srcCount };
+      const summary = this.getSummary();
+      return { summary, bytes, addedPages: summary.pageCount - before };
     });
   }
 
-  extractPages(pageIndices: number[]): Uint8Array {
-    const doc = this.requireDoc();
-    const out = new this.mupdf.PDFDocument();
-    for (const idx of pageIndices) {
-      if (idx >= 0 && idx < doc.countPages()) {
-        out.graftPage(-1, doc, idx);
-      }
+  private openSource({ name, bytes }: SourceFile): MuPdfNamespace.PDFDocument {
+    let source: MuPdfNamespace.PDFDocument | null;
+    try {
+      source = this.mupdf.Document.openDocument(new Uint8Array(bytes), 'application/pdf').asPDF();
+    } catch {
+      source = null;
     }
+    if (!source) throw new Error(`${name} could not be read as a PDF.`);
+    if (source.needsPassword()) throw new Error(`${name} needs a password. Open it alone, export a copy without the password, then add that.`);
+    return source;
+  }
+
+  private addSources(doc: MuPdfNamespace.PDFDocument, files: SourceFile[]): void {
+    for (const file of files) {
+      if (file.kind === 'picture') {
+        this.addPicture(doc, file);
+        continue;
+      }
+      const source = this.openSource(file);
+      copyPages(doc, source, Array.from({ length: source.countPages() }, (_, i) => i));
+    }
+  }
+
+  /** A page of the picture's own shape: as large as it would be on a screen, but no longer than A4. */
+  private addPicture(doc: MuPdfNamespace.PDFDocument, { name, bytes }: SourceFile): void {
+    try {
+      const { bytes: plain, orientation } = isJpeg(bytes) ? plainJpeg(bytes) : { bytes, orientation: 1 };
+      const image = new this.mupdf.Image(plain);
+      const [w, h] = orientation > 4 ? [image.getHeight(), image.getWidth()] : [image.getWidth(), image.getHeight()];
+      const scale = Math.min(0.75, 842 / Math.max(w, h));
+      const [width, height] = [w * scale, h * scale];
+      const pictures = doc.newDictionary();
+      pictures.put('Picture', doc.addImage(image));
+      const resources = doc.newDictionary();
+      resources.put('XObject', pictures);
+      const matrix = uprightMatrix(orientation, width, height).map((v) => v.toFixed(3)).join(' ');
+      doc.insertPage(-1, doc.addPage([0, 0, width, height], 0, resources, `q ${matrix} cm /Picture Do Q`));
+    } catch {
+      throw new Error(`${name} could not be read as a picture.`);
+    }
+  }
+
+  /** A smaller version of a PDF, which need not be the one that is open. */
+  compress(bytes: Uint8Array, level: SmallerLevel, progress?: (done: number, of: number) => void): Uint8Array {
+    return compressed(this.mupdf, bytes, level, progress);
+  }
+
+  /** A page as a picture to keep, drawn at so many dots to the inch. */
+  renderPicture(pageIndex: number, dpi: number, format: PictureFormat): Uint8Array {
+    const page = this.requireDoc().loadPage(pageIndex);
+    const [x0, y0, x1, y1] = page.getBounds();
+    // A poster would otherwise take more memory than there is.
+    const scale = Math.min(dpi / 72, Math.sqrt(MAX_PICTURE / ((x1 - x0) * (y1 - y0))));
+    const pixmap = page.toPixmap(this.mupdf.Matrix.scale(scale, scale), this.mupdf.ColorSpace.DeviceRGB, false, true);
+    pixmap.setResolution(Math.round(scale * 72), Math.round(scale * 72));
+    const picture = new Uint8Array(format === 'png' ? pixmap.asPNG() : pixmap.asJPEG(90));
+    pixmap.destroy();
+    return picture;
+  }
+
+  /** The pages as a PDF of their own, with what is on them, and nothing from the rest of the document. */
+  extractPages(pageIndices: number[]): Uint8Array {
+    const count = this.requireDoc().countPages();
+    const source = this.mupdf.Document.openDocument(new Uint8Array(this.getBytes()), 'application/pdf').asPDF()!;
+    const out = new this.mupdf.PDFDocument();
+    copyPages(out, source, pageIndices.filter((p) => p >= 0 && p < count));
     return new Uint8Array(out.saveToBuffer('garbage=4,clean,compress').asUint8Array());
   }
 
@@ -1389,6 +1460,8 @@ interface Setting {
 
 type PlacedEdit = TextEditItem & { setting?: Setting };
 
+/** The most pixels a page is saved as a picture with. */
+const MAX_PICTURE = 50e6;
 const NOTE_SIZE = 20;
 const LEADING = 1.2;
 
@@ -1535,16 +1608,6 @@ function embed(doc: MuPdfNamespace.PDFDocument, glyphs: FontGlyphs): MuPdfNamesp
   return font;
 }
 
-/** What is at the end of a path, or null: MuPDF fails if asked for something inside what is not there. */
-function entry(from: MuPdfNamespace.PDFObject, ...path: string[]): MuPdfNamespace.PDFObject {
-  let at = from;
-  for (const key of path) {
-    if (!at.isDictionary()) return at;
-    at = at.get(key);
-  }
-  return at;
-}
-
 /** The part of a field that holds an entry: the box on the page, or a parent it shares with others. */
 function fieldWith(widget: MuPdfNamespace.PDFObject, key: string): MuPdfNamespace.PDFObject {
   let owner = widget;
@@ -1592,12 +1655,6 @@ function runOf(line: LineEntry): Pick<PageTextLine, 'origin' | 'angle' | 'length
   const height = line.rect[3] - line.rect[1];
   const length = angle % 180 === 0 ? width : angle % 90 === 0 ? height : Math.hypot(dx, dy) + line.fontSize * 0.5;
   return { origin: first.origin, angle, length };
-}
-
-function assertReadable(doc: MuPdfNamespace.Document): void {
-  if (doc.needsPassword()) {
-    throw new Error('This PDF needs a password to open. Save a copy without the password, then open that.');
-  }
 }
 
 /** Special spaces and hyphens as plain ones, one for one, so that places in the text do not move. */
@@ -1676,20 +1733,6 @@ function fitTextBox(edit: TextEditItem, font: MuPdfNamespace.Font, pageWidth: nu
 
 function nameOf(obj: MuPdfNamespace.PDFObject): string {
   return obj.isName() ? obj.asName() : '';
-}
-
-function listOf(obj: MuPdfNamespace.PDFObject): MuPdfNamespace.PDFObject[] {
-  return obj.isArray() ? Array.from({ length: obj.length }, (_, i) => obj.get(i)) : [];
-}
-
-function setAnnots(doc: MuPdfNamespace.PDFDocument, page: MuPdfNamespace.PDFObject, annots: MuPdfNamespace.PDFObject[]): void {
-  if (annots.length === 0) {
-    page.delete('Annots');
-    return;
-  }
-  const list = doc.newArray();
-  annots.forEach((a) => list.push(a));
-  page.put('Annots', list);
 }
 
 /**
