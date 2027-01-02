@@ -608,6 +608,26 @@ describe('documents and pages', () => {
     expect(core.getSummary().notes.map((n) => n.contents)).toEqual(['Look here']);
   });
 
+  it('puts a comment on words, and finds where words selected are so that only they are redacted', () => {
+    const core = load(pdf(line(700, 'Alpha beta gamma') + line(686, 'Delta epsilon')));
+    const spans = [{ pageIndex: 0, line: 0, start: 6, end: 16 }, { pageIndex: 0, line: 1, start: 0, end: 5 }];
+    core.addMarkup('Highlight', spans, '#FFD54A', 'Is this right?');
+    expect(core.getSummary().notes).toMatchObject([{ type: 'Highlight', contents: 'Is this right?' }]);
+    const found = core.locateSpans(spans);
+    expect(found.map((m) => m.text)).toEqual(['beta gamma', 'Delta']);
+    core.applyEditsAndRedactions(found.map((m) => region(m.rect, { id: m.id, matchedText: m.text, textRects: m.textRects })), []);
+    expect(core.getPageStructure(0).lines.map((l) => l.text.trim())).toEqual(['Alpha', 'epsilon']);
+  });
+
+  it('takes out a line whose words were all deleted, and draws nothing in its place', () => {
+    const core = load(pdf(line(700, 'Keep this') + line(600, 'Drop this')));
+    const { rect } = core.getPageStructure(0).lines[1];
+    core.applyEditsAndRedactions([], [
+      { id: 'e', pageIndex: 0, kind: 'replace', originalRect: rect, rect, text: '', font: 'Helv', fontSize: 12, colorHex: '#000000', original: true }
+    ]);
+    expect(core.getPageStructure(0).lines.map((l) => l.text)).toEqual(['Keep this']);
+  });
+
   it('keeps mark-up through a redaction elsewhere, and takes out the mark-up under one', () => {
     const core = load(pdf(line(700, 'Secret') + line(600, 'Public')));
     core.addMarkup('Highlight', [{ pageIndex: 0, line: 0, start: 0, end: 6 }], '#FFD54A');

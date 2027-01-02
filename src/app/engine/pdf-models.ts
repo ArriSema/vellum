@@ -100,6 +100,24 @@ export interface TextEditItem {
   original?: boolean;
   /** How far a replacement has been moved from where the old words stood. */
   shift?: [number, number];
+  look?: TextLook;
+  /** What the document's own font lacks of the new words. */
+  missing?: string;
+}
+
+/** How a line looks on the page, for words typed over it to look the same. */
+export interface TextLook {
+  /** Where its first letter stands, from the corner of the edit's box. */
+  stand: [number, number];
+  /** The direction it runs in, in degrees clockwise. */
+  angle: number;
+  /** Its own font's name and style, and how much wider it sets the line than the browser does. */
+  family: string;
+  bold: boolean;
+  slanted: boolean;
+  stretch: number;
+  /** The colour behind it. */
+  backing: string;
 }
 
 /** A signature waiting to be drawn into the page. */
@@ -289,6 +307,14 @@ export const MARKUP_COLORS = [
   { name: 'Red', hex: '#E5675E' }
 ] as const;
 
+/** For lines under or through words, which are too thin for the colours above. */
+export const LINE_COLORS = [
+  { name: 'Black', hex: '#000000' },
+  { name: 'Red', hex: '#C5221F' },
+  { name: 'Blue', hex: '#1A5FB4' },
+  { name: 'Green', hex: '#1E7B34' }
+] as const;
+
 export const EXEMPTION_PRESETS = ['', 'REDACTED', 'CONFIDENTIAL', 'POPIA', 'PRIVILEGED', 'PII'] as const;
 
 export const DEFAULT_SANITIZE_OPTIONS: SanitizeOptions = {
@@ -348,4 +374,9 @@ export interface TextDraft {
   original?: boolean;
   /** What the document's own font lacks of the new words. */
   missing?: string;
+  look?: TextLook;
+  /** What it said when it was opened, to tell whether anything has changed. */
+  was?: string;
+  /** Where to put the cursor: before which letter. */
+  caret: number;
 }

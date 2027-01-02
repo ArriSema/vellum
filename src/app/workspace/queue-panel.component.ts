@@ -178,7 +178,7 @@ import { IconComponent } from '../ui/icon/icon.component';
                 </span>
                 <span class="text-[0.6875rem] text-ink-faint">Page {{ edit.pageIndex + 1 }}</span>
               </div>
-              <p class="mt-1 truncate text-[0.75rem] font-medium text-ink">{{ edit.text }}</p>
+              <p class="mt-1 truncate text-[0.75rem] font-medium text-ink">{{ edit.text || 'Line taken out' }}</p>
             </button>
 
             <button

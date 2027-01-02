@@ -1,12 +1,11 @@
-import { ChangeDetectionStrategy, Component, ElementRef, computed, effect, inject, input, signal, viewChild } from '@angular/core';
-import { FormsModule } from '@angular/forms';
+import { ChangeDetectionStrategy, Component, ElementRef, computed, effect, inject, input, signal, untracked, viewChild } from '@angular/core';
 import {
+  LINE_COLORS,
   MARKUP_COLORS,
   PageInfo,
   PageLink,
   PageStructure,
   PageTextLine,
-  PdfFontFamily,
   PdfRect,
   RedactionMark,
   SearchMatch,
@@ -19,8 +18,10 @@ import { PageImageComponent } from '../reader/page-image.component';
 import { FormFieldComponent } from '../editor/form-field.component';
 import { PageLoader } from '../reader/page-loader.service';
 import { moved, resized } from '../editor/rects';
+import { colourBehind, familyLike, letterAt, lookOf, textStyle } from '../editor/text-look';
 import { fillTextLayer } from '../reader/text-layer';
 import { IconComponent } from '../ui/icon/icon.component';
+import { SwatchesComponent } from '../ui/swatches.component';
 
 /** The most pixels a page is drawn with: past this a closer look costs memory and shows nothing more. */
 const MAX_PIXELS = 16e6;
@@ -29,11 +30,13 @@ type Corner = 'nw' | 'ne' | 'sw' | 'se';
 
 const MARKUP_TOOLS: ToolMode[] = ['highlight', 'underline', 'strikeout', 'comment'];
 
+const NOTE_TITLES: Record<string, string> = { Highlight: 'Highlight', Underline: 'Underline', StrikeOut: 'Strike out' };
+
 /** One page: its picture, its words and links, and whatever is staged on it. */
 @Component({
   selector: 'vl-page-view',
   standalone: true,
-  imports: [FormFieldComponent, FormsModule, IconComponent, PageImageComponent],
+  imports: [FormFieldComponent, IconComponent, PageImageComponent, SwatchesComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   host: {
     class: 'absolute block bg-white shadow-lg ring-1 ring-line/70',
@@ -45,6 +48,8 @@ const MARKUP_TOOLS: ToolMode[] = ['highlight', 'underline', 'strikeout', 'commen
     '[class.cursor-text]': "studio.activeTool() === 'text'",
     '[style.touch-action]': "drawing() ? 'pinch-zoom' : null",
     '(pointerdown)': 'onStagePointerDown($event)',
+    // A box being drawn should not select words as it goes.
+    '(mousedown)': 'dragStart && $event.preventDefault()',
     '(pointermove)': 'onStagePointerMove($event)',
     '(pointerup)': 'onStagePointerUp($event)',
     '(pointercancel)': 'cancelDrag(); held = null; live.set(null)',
@@ -62,6 +67,7 @@ const MARKUP_TOOLS: ToolMode[] = ['highlight', 'underline', 'strikeout', 'commen
       <div
         #textLayer
         class="vl-text-layer"
+        [style.cursor]="drawing() || studio.activeTool() === 'comment' ? 'inherit' : null"
         [style.width.px]="page().width"
         [style.height.px]="page().height"
         [style.transform]="'scale(' + studio.zoom() + ')'"
@@ -235,39 +241,38 @@ const MARKUP_TOOLS: ToolMode[] = ['highlight', 'underline', 'strikeout', 'commen
       </div>
     }
 
-    <!-- Staged Text Edits Preview -->
+    <!-- The old words of lines that have been edited, or are being, out of sight -->
+    @for (cover of covers(); track cover.id) {
+      <div
+        class="absolute"
+        [attr.data-cover]="cover.id"
+        [style.background]="cover.backing"
+        [style.left.%]="toLeftPct(cover.rect)"
+        [style.top.%]="toTopPct(cover.rect)"
+        [style.width.%]="toWidthPct(cover.rect)"
+        [style.height.%]="toHeightPct(cover.rect)"
+        (pointerdown)="$event.stopPropagation()"
+        (click)="openCovered(cover.id, $event)"
+      ></div>
+    }
+
+    <!-- Edited and added text, waiting to be applied -->
     @for (edit of edits(); track edit.id) {
       <div
-        class="group absolute rounded border border-dashed border-accent bg-white/95 px-1 py-0.5 shadow-sm"
-        [class.ring-2]="studio.selectedTextEditId() === edit.id"
-        [class.ring-accent]="studio.selectedTextEditId() === edit.id"
-        [class.vl-movable]="true"
+        class="vl-text-edit vl-movable group"
+        [class.vl-text-edit--selected]="studio.selectedTextEditId() === edit.id"
         [attr.data-staged]="edit.id"
-        [style.left.%]="toLeftPct(now(edit))"
-        [style.top.%]="toTopPct(now(edit))"
-        [style.min-width.%]="toWidthPct(now(edit))"
-        [style.min-height.%]="toHeightPct(now(edit))"
+        [style]="textStyle(edit, now(edit), page().width, studio.zoom())"
         (pointerdown)="grab($event, 'text', edit)"
         (click)="openExistingTextEdit(edit, $event)"
-      >
-        <span
-          class="block whitespace-pre-wrap leading-tight"
-          [style.color]="edit.colorHex"
-          [style.font-size.px]="edit.fontSize * studio.zoom()"
-          [style.font-family]="cssFontFamily(edit.font)"
-        >
-          {{ edit.text }}
-        </span>
-
-        <button
+        >{{ edit.text || ' ' }}<button
           type="button"
-          class="absolute -right-2 -top-2 hidden h-5 w-5 items-center justify-center rounded-full bg-danger text-surface shadow group-hover:flex"
+          class="absolute -right-3 -top-3 hidden h-5 w-5 items-center justify-center rounded-full bg-danger text-surface shadow group-hover:flex"
           (click)="removeTextEdit(edit.id, $event)"
           aria-label="Remove staged text edit"
         >
           <vl-icon name="close" [size]="14" />
-        </button>
-      </div>
+        </button></div>
     }
 
     <!-- Signatures waiting to be drawn in -->
@@ -322,6 +327,18 @@ const MARKUP_TOOLS: ToolMode[] = ['highlight', 'underline', 'strikeout', 'commen
       ></div>
     }
 
+    <!-- The words a new comment is on -->
+    @for (part of commented(); track $index) {
+      <div
+        class="pointer-events-none absolute mix-blend-multiply"
+        [style.background]="studio.noteDraft()?.colorHex"
+        [style.left.%]="toLeftPct(part.rect)"
+        [style.top.%]="toTopPct(part.rect)"
+        [style.width.%]="toWidthPct(part.rect)"
+        [style.height.%]="toHeightPct(part.rect)"
+      ></div>
+    }
+
     <!-- A comment, being read or written -->
     @if (note(); as note) {
       <form
@@ -334,7 +351,7 @@ const MARKUP_TOOLS: ToolMode[] = ['highlight', 'underline', 'strikeout', 'commen
         (keydown.escape)="$event.stopPropagation(); studio.noteDraft.set(null)"
       >
         <div class="mb-2 flex items-center justify-between">
-          <span class="vl-eyebrow text-accent">Comment</span>
+          <span class="vl-eyebrow text-accent">{{ note.index === undefined ? 'Comment' : (noteTitles[note.type] || 'Comment') }}</span>
           <button type="button" class="vl-icon-btn h-6 w-6" (click)="studio.noteDraft.set(null)" aria-label="Close">
             <vl-icon name="close" [size]="16" />
           </button>
@@ -347,24 +364,16 @@ const MARKUP_TOOLS: ToolMode[] = ['highlight', 'underline', 'strikeout', 'commen
           placeholder="Write a comment"
           aria-label="Comment"
           [value]="note.contents"
-          (input)="changeNote({ contents: noteBox.value })"
+          (input)="changeNote(noteBox.value)"
           (keydown.meta.enter)="studio.saveNote(note)"
           (keydown.control.enter)="studio.saveNote(note)"
         ></textarea>
         <div class="flex items-center gap-1.5">
-          @for (color of colors; track color.hex) {
-            <button
-              type="button"
-              class="h-5 w-5 rounded-full border border-line"
-              [style.background]="color.hex"
-              [class.ring-2]="note.colorHex === color.hex"
-              [class.ring-accent]="note.colorHex === color.hex"
-              (click)="changeNote({ colorHex: color.hex })"
-              [attr.aria-label]="color.name"
-              [attr.aria-pressed]="note.colorHex === color.hex"
-              [title]="color.name"
-            ></button>
-          }
+          <vl-swatches
+            [colors]="note.type === 'Underline' || note.type === 'StrikeOut' ? lineColors : colors"
+            [value]="note.colorHex"
+            (picked)="studio.recolourNote($event)"
+          />
           <span class="flex-1"></span>
           @if (note.index !== undefined) {
             <button
@@ -382,85 +391,25 @@ const MARKUP_TOOLS: ToolMode[] = ['highlight', 'underline', 'strikeout', 'commen
       </form>
     }
 
-    <!-- Inline floating Text Editor popover -->
+    <!-- Text being typed, in its place. The unseen copy of the words gives the box its size. -->
     @if (draft(); as draft) {
       <div
-        class="absolute z-30 w-80 max-w-[92%] rounded-2xl border border-line bg-surface p-3 shadow-xl"
-        [style.left.%]="Math.min(55, Math.max(2, toLeftPct(draft.rect)))"
-        [style.top.%]="Math.min(72, Math.max(2, toTopPct(draft.rect)))"
+        class="vl-text-edit vl-text-edit--typing"
+        [style]="textStyle(draft, draft.rect, page().width, studio.zoom())"
         (pointerdown)="$event.stopPropagation()"
         (click)="$event.stopPropagation()"
       >
-        <div class="mb-2 flex items-center justify-between">
-          <span class="vl-eyebrow text-accent">
-            {{ draft.kind === 'replace' ? 'Edit text' : 'Add text' }}
-          </span>
-          <button type="button" class="vl-icon-btn h-6 w-6" (click)="studio.textDraft.set(null)" aria-label="Close">
-            <vl-icon name="close" [size]="16" />
-          </button>
-        </div>
-
+        <span class="invisible" aria-hidden="true">{{ draft.text + '\u200b' }}</span>
         <textarea
-          rows="2"
-          class="vl-input mb-2 resize-none text-sm"
-          placeholder="Enter replacement or new text…"
-          [ngModel]="draft.text"
-          (ngModelChange)="updateDraftText($event)"
-          (keydown.meta.enter)="commitTextDraft()"
-          (keydown.control.enter)="commitTextDraft()"
-          autofocus
+          #textBox
+          id="text-draft"
+          rows="1"
+          spellcheck="false"
+          [attr.aria-label]="draft.kind === 'replace' ? 'Edit this line' : 'New text'"
+          [value]="draft.text"
+          (input)="studio.changeText({ text: textBox.value })"
+          (keydown)="onDraftKey($event)"
         ></textarea>
-
-        <div class="mb-3 flex items-center gap-2 text-xs">
-          <select
-            class="rounded-full border border-line bg-canvas px-2 py-1 text-xs text-ink"
-            aria-label="Font"
-            [ngModel]="draft.original ? 'Original' : draft.font"
-            (ngModelChange)="updateDraftFont($event)"
-          >
-            @if (draft.kind === 'replace') {
-              <option value="Original">Document's own</option>
-            }
-            <option value="Helv">Helvetica</option>
-            <option value="TiRo">Times</option>
-            <option value="Cour">Courier</option>
-          </select>
-          <input
-            type="number"
-            min="4"
-            max="144"
-            step="any"
-            aria-label="Size"
-            class="w-16 rounded-full border border-line bg-canvas px-2 py-1 text-center text-xs text-ink"
-            [ngModel]="draft.fontSize"
-            (ngModelChange)="updateDraftSize(+$event || 12)"
-          />
-          <input
-            type="color"
-            class="h-6 w-7 cursor-pointer rounded border-0 bg-transparent p-0"
-            [ngModel]="draft.colorHex"
-            (ngModelChange)="updateDraftColor($event)"
-          />
-        </div>
-
-        @if (draft.original && draft.missing) {
-          <p class="mb-3 text-xs leading-5 text-ink-soft" role="status">
-            {{ lacking(draft.missing) }} A look-alike will be used.
-          </p>
-        }
-
-        <div class="flex items-center justify-end gap-1.5">
-          <button type="button" class="vl-btn py-1 text-xs" (click)="studio.textDraft.set(null)">Cancel</button>
-          <button
-            type="button"
-            class="vl-btn-primary py-1 text-xs"
-            [disabled]="!draft.text.trim()"
-            (click)="commitTextDraft()"
-          >
-            <vl-icon name="check" [size]="16" />
-            <span>Stage</span>
-          </button>
-        </div>
       </div>
     }
   `
@@ -478,21 +427,33 @@ export class PageViewComponent {
   protected readonly dragRect = signal<PdfRect | null>(null);
 
   protected readonly drawing = computed(() => this.studio.activeTool() === 'blackout' || this.studio.activeTool() === 'erase');
-  protected readonly wordsSelectable = computed(() => !this.drawing() && !['text', 'sign', 'comment'].includes(this.studio.activeTool()));
+  protected readonly wordsSelectable = computed(() => !['text', 'sign'].includes(this.studio.activeTool()));
   protected readonly matchesStageable = computed(() => !this.studio.findOpen() && (this.drawing() || this.studio.activeTool() === 'search'));
   protected readonly draft = computed(() => {
     const draft = this.studio.textDraft();
     return draft?.pageIndex === this.page().index ? draft : null;
   });
   protected readonly marks = computed(() => this.studio.redactions().filter((x) => x.pageIndex === this.page().index));
-  protected readonly edits = computed(() => this.studio.textEdits().filter((x) => x.pageIndex === this.page().index));
+  private readonly allEdits = computed(() => this.studio.textEdits().filter((x) => x.pageIndex === this.page().index));
+  /** Without the one open for typing. */
+  protected readonly edits = computed(() => this.allEdits().filter((x) => x.id !== this.draft()?.editingId));
+  protected readonly covers = computed(() => {
+    const draft = this.draft();
+    return [...this.edits(), ...(draft ? [{ ...draft, id: '' }] : [])].flatMap((x) =>
+      x.kind === 'replace' && x.originalRect ? [{ id: x.id, rect: x.originalRect, backing: x.look?.backing ?? '#ffffff' }] : []
+    );
+  });
   protected readonly signatures = computed(() => this.studio.signatures().filter((x) => x.pageIndex === this.page().index));
   protected readonly fields = computed(() => this.studio.fields().filter((x) => x.pageIndex === this.page().index));
   protected readonly note = computed(() => {
     const note = this.studio.noteDraft();
     return note?.pageIndex === this.page().index ? note : null;
   });
+  protected readonly commented = computed(() => this.studio.noteDraft()?.on?.filter((x) => x.pageIndex === this.page().index) ?? []);
   protected readonly colors = MARKUP_COLORS;
+  protected readonly lineColors = LINE_COLORS;
+  protected readonly noteTitles = NOTE_TITLES;
+  protected readonly textStyle = textStyle;
   protected readonly corners = ['nw', 'ne', 'sw', 'se'] as const;
 
   /** Something staged that the pointer has hold of, and where it would be put if let go now. */
@@ -510,8 +471,25 @@ export class PageViewComponent {
 
   private readonly noteBox = viewChild<ElementRef<HTMLTextAreaElement>>('noteBox');
 
+  private readonly textBox = viewChild<ElementRef<HTMLTextAreaElement>>('textBox');
+  /** Changes when other words are opened, but not as they are typed or set differently. */
+  private readonly opened = computed(() => {
+    const d = this.draft();
+    return d ? `${d.editingId}:${d.rect}:${d.was}` : '';
+  });
+
   constructor() {
     effect(() => this.noteBox()?.nativeElement.focus());
+    effect(() => {
+      this.opened();
+      const box = this.textBox()?.nativeElement;
+      const caret = untracked(this.draft)?.caret ?? 0;
+      // After the words are in it.
+      if (box) queueMicrotask(() => {
+        box.focus({ preventScroll: true });
+        box.setSelectionRange(caret, caret);
+      });
+    });
     const loader = inject(PageLoader);
     const pageIndex = computed(() => this.page().index);
     effect((onCleanup) => {
@@ -530,14 +508,8 @@ export class PageViewComponent {
     });
   }
 
-  protected changeNote(change: { contents?: string; colorHex?: string }): void {
-    this.studio.noteDraft.update((note) => (note ? { ...note, ...change } : null));
-  }
-
-  protected lacking(letters: string): string {
-    return letters.length > 8
-      ? "The document's own font cannot be reused here."
-      : `The document's own font has no ${[...letters].join(' ')}.`;
+  protected changeNote(contents: string): void {
+    this.studio.noteDraft.update((note) => (note ? { ...note, contents } : null));
   }
 
   protected follow(link: PageLink): void {
@@ -607,15 +579,12 @@ export class PageViewComponent {
     return (Math.abs(r[3] - r[1]) / h) * 100;
   }
 
-  protected cssFontFamily(font: PdfFontFamily): string {
-    switch (font) {
-      case 'TiRo':
-        return 'Georgia, "Times New Roman", serif';
-      case 'Cour':
-        return '"JetBrains Mono", ui-monospace, monospace';
-      default:
-        return '"Public Sans", Helvetica, Arial, sans-serif';
-    }
+  /** Whether a point is on a line of text, or as near to one as a hand aiming for it would come. */
+  private onWords([x, y]: [number, number]): boolean {
+    return (this.structure()?.lines ?? []).some(({ rect: [x0, y0, x1, y1] }) => {
+      const slack = Math.min(4, (y1 - y0) * 0.2);
+      return x >= x0 - slack && x <= x1 + slack && y >= y0 - slack && y <= y1 + slack;
+    });
   }
 
   protected onStagePointerDown(event: PointerEvent): void {
@@ -624,11 +593,15 @@ export class PageViewComponent {
     const pt = this.clientToPdfPoint(event);
     if (!pt) return;
 
-    this.spent = tool === 'sign' && this.studio.selectedSignatureId() !== null;
+    this.spent = (tool === 'sign' && this.studio.selectedSignatureId() !== null) || this.studio.textDraft() !== null;
+    this.studio.finishText();
     this.studio.select(null);
 
     if (tool === 'blackout' || tool === 'erase') {
-      this.studio.textDraft.set(null);
+      // On words, the browser selects them. A finger draws, and selects by being held down.
+      if (event.pointerType !== 'touch' && !event.shiftKey && this.onWords(pt)) return;
+      event.stopPropagation();
+      document.getSelection()?.removeAllRanges();
       this.dragStart = pt;
       this.dragRect.set([pt[0], pt[1], pt[0], pt[1]]);
       (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
@@ -659,18 +632,21 @@ export class PageViewComponent {
         .filter((n) => n.pageIndex === page.index && n.areas.some(inside))
         .sort((a, b) => area(a.rect) - area(b.rect));
       if (hit) {
-        this.studio.openNote(hit);
-      } else if (tool === 'comment' && !this.studio.noteDraft()) {
+        void this.studio.openNote(hit);
+      } else if (this.studio.noteDraft()) {
+        // A click away from a comment keeps what was written.
+        void this.studio.finishNote();
+        this.studio.noteDraft.set(null);
+      } else if (tool === 'comment') {
         this.studio.noteDraft.set({
           pageIndex: page.index,
           type: 'Text',
           rect: [pt[0], pt[1], pt[0] + 20, pt[1] + 20],
           areas: [],
           contents: '',
+          saved: '',
           colorHex: this.studio.markupColor()
         });
-      } else {
-        this.studio.noteDraft.set(null);
       }
       return;
     }
@@ -678,15 +654,17 @@ export class PageViewComponent {
     const fontSize = this.studio.activeTextSize();
     const maxX = page.width - 16;
     const x = Math.min(pt[0], maxX - 60);
-    const y = Math.min(pt[1], page.height - 20 - fontSize);
-    this.studio.textDraft.set({
+    // So that the words stand where the click was, not under it.
+    const y = Math.max(0, Math.min(pt[1] - fontSize * 0.6, page.height - 20 - fontSize));
+    this.studio.startText({
       pageIndex: page.index,
       kind: 'add',
       rect: [x, y, Math.min(maxX, x + 220), y + fontSize * 1.6],
       text: '',
       font: this.studio.activeTextFont(),
       fontSize,
-      colorHex: this.studio.activeTextColor()
+      colorHex: this.studio.activeTextColor(),
+      caret: 0
     });
   }
 
@@ -734,11 +712,8 @@ export class PageViewComponent {
 
   protected openLineEditor(line: PageTextLine, event: MouseEvent): void {
     event.stopPropagation();
-    const mappedFont: PdfFontFamily = /cour|mono|consol/i.test(line.fontName)
-      ? 'Cour'
-      : /time|serif|roman|georgia|garamond|minion|cambria|cmr/i.test(line.fontName) && !/sans/i.test(line.fontName)
-        ? 'TiRo'
-        : 'Helv';
+    const at = this.clientToPdfPoint(event);
+    if (!at || this.studio.busy()) return;
     const pad = 1.5;
     const expanded: PdfRect = [
       Math.max(0, line.rect[0] - pad),
@@ -746,18 +721,22 @@ export class PageViewComponent {
       line.rect[2] + pad,
       line.rect[3] + pad
     ];
-    this.studio.textDraft.set({
+    const rect: PdfRect = [line.rect[0], line.rect[1], Math.max(line.rect[2] + 40, line.rect[0] + 180), line.rect[3] + 6];
+    const picture = this.host.nativeElement.querySelector<HTMLImageElement>('vl-page-image img');
+    const draft = {
       pageIndex: this.page().index,
-      kind: 'replace',
+      kind: 'replace' as const,
       originalRect: expanded,
-      rect: [line.rect[0], line.rect[1], Math.max(line.rect[2] + 40, line.rect[0] + 180), line.rect[3] + 6],
+      rect,
       text: line.text.trim(),
-      font: mappedFont,
+      font: familyLike(line.fontName),
       fontSize: line.fontSize,
       colorHex: line.colorHex,
-      original: true
-    });
-    this.studio.checkLetters();
+      original: true,
+      look: lookOf(line, rect, colourBehind(picture, expanded, this.page()))
+    };
+    // A click from the keyboard is not at a place.
+    this.studio.startText({ ...draft, caret: event.detail === 0 ? draft.text.length : letterAt(draft, rect, at) });
   }
 
   protected openExistingTextEdit(edit: TextEditItem, event: MouseEvent): void {
@@ -766,70 +745,29 @@ export class PageViewComponent {
       this.spent = false;
       return;
     }
-    this.studio.select('text', edit.id);
-    this.studio.textDraft.set({
-      pageIndex: this.page().index,
-      editingId: edit.id,
-      kind: edit.kind,
-      originalRect: edit.originalRect,
-      rect: edit.rect,
-      text: edit.text,
-      font: edit.font,
-      fontSize: edit.fontSize,
-      colorHex: edit.colorHex,
-      original: edit.original
-    });
-    this.studio.checkLetters();
+    const at = this.clientToPdfPoint(event);
+    const { id, ...draft } = edit;
+    this.studio.startText({ ...draft, editingId: id, caret: at ? letterAt(edit, edit.rect, at) : edit.text.length });
   }
 
-  protected updateDraftText(text: string): void {
-    this.studio.textDraft.update((d) => (d ? { ...d, text } : null));
-    this.studio.checkLetters();
+  /** A click where the old words were, which may be all there is to click if they were taken out or moved. */
+  protected openCovered(id: string, event: MouseEvent): void {
+    event.stopPropagation();
+    this.spent = false;
+    const edit = this.allEdits().find((x) => x.id === id);
+    if (edit && this.studio.activeTool() === 'text') this.openExistingTextEdit(edit, event);
   }
 
-  protected updateDraftFont(font: string): void {
-    if (font === 'Original') {
-      this.studio.textDraft.update((d) => (d ? { ...d, original: true } : null));
-      this.studio.checkLetters();
-      return;
+  protected onDraftKey(event: KeyboardEvent): void {
+    if (event.isComposing) return;
+    const replacing = this.draft()?.kind === 'replace';
+    if (event.key === 'Escape') {
+      event.stopPropagation();
+      this.studio.textDraft.set(null);
+    } else if (event.key === 'Enter' && !event.shiftKey && (replacing || event.metaKey || event.ctrlKey)) {
+      event.preventDefault();
+      this.studio.finishText();
     }
-    if (font !== 'Helv' && font !== 'TiRo' && font !== 'Cour') return;
-    this.studio.textDraft.update((d) => (d ? { ...d, font, original: false } : null));
-  }
-
-  protected updateDraftSize(fontSize: number): void {
-    this.studio.textDraft.update((d) => (d ? { ...d, fontSize } : null));
-  }
-
-  protected updateDraftColor(colorHex: string): void {
-    this.studio.textDraft.update((d) => (d ? { ...d, colorHex } : null));
-  }
-
-  protected commitTextDraft(): void {
-    const draft = this.draft();
-    if (!draft || !draft.text.trim()) return;
-    if (draft.editingId) {
-      this.studio.updateTextEdit(draft.editingId, {
-        text: draft.text,
-        font: draft.font,
-        fontSize: draft.fontSize,
-        colorHex: draft.colorHex,
-        original: draft.original
-      });
-    } else {
-      this.studio.addTextEdit({
-        pageIndex: draft.pageIndex,
-        kind: draft.kind,
-        originalRect: draft.originalRect,
-        rect: draft.rect,
-        text: draft.text,
-        font: draft.font,
-        fontSize: draft.fontSize,
-        colorHex: draft.colorHex,
-        original: draft.original
-      });
-    }
-    this.studio.textDraft.set(null);
   }
 
   protected stageSingleMatch(match: SearchMatch, event: MouseEvent): void {

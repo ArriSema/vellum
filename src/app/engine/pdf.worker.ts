@@ -23,7 +23,8 @@ type WorkerCommand =
   | { type: 'search'; query: string; regex: boolean; caseSensitive: boolean; fromPage: number; toPage: number }
   | { type: 'applyEdits'; redactions: RedactionMark[]; textEdits: TextEditItem[]; signatures: SignatureItem[]; sanitize?: SanitizeOptions }
   | { type: 'fillField'; pageIndex: number; index: number; name: string; value: string | boolean }
-  | { type: 'addMarkup'; kind: MarkupKind; spans: TextSpan[]; colorHex: string }
+  | { type: 'addMarkup'; kind: MarkupKind; spans: TextSpan[]; colorHex: string; contents?: string }
+  | { type: 'locateSpans'; spans: TextSpan[] }
   | { type: 'addComment'; pageIndex: number; at: [number, number]; contents: string; colorHex: string }
   | { type: 'changeNote'; note: Pick<PageNote, 'pageIndex' | 'index' | 'type'>; change: { contents?: string; colorHex?: string } | null }
   | { type: 'findPictures'; fromPage: number; toPage: number }
@@ -116,7 +117,10 @@ addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
         result = core.fillField(command.pageIndex, command.index, command.name, command.value);
         break;
       case 'addMarkup':
-        result = core.addMarkup(command.kind, command.spans, command.colorHex);
+        result = core.addMarkup(command.kind, command.spans, command.colorHex, command.contents);
+        break;
+      case 'locateSpans':
+        result = core.locateSpans(command.spans);
         break;
       case 'addComment':
         result = core.addComment(command.pageIndex, command.at, command.contents, command.colorHex);

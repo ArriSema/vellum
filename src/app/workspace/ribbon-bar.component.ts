@@ -1,7 +1,8 @@
 import { ChangeDetectionStrategy, Component, computed, inject, output } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { BLACKOUT_COLORS, EXEMPTION_PRESETS, MARKUP_COLORS, PdfFontFamily, ToolMode } from '../engine/pdf-models';
+import { BLACKOUT_COLORS, EXEMPTION_PRESETS, LINE_COLORS, MARKUP_COLORS, PdfFontFamily, ToolMode } from '../engine/pdf-models';
 import { PdfStudioService } from '../engine/pdf-worker.service';
+import { SwatchesComponent } from '../ui/swatches.component';
 import { IconComponent, IconName } from '../ui/icon/icon.component';
 import { LogoComponent } from '../ui/logo.component';
 import { ThemeService } from '../ui/theme.service';
@@ -29,7 +30,7 @@ const GROUPS: ToolGroup[] = [
       { id: 'highlight', label: 'Highlight', icon: 'ink_highlighter', hint: 'Drag over the words to highlight' },
       { id: 'underline', label: 'Underline', icon: 'format_underlined', hint: 'Drag over the words to underline' },
       { id: 'strikeout', label: 'Strike out', icon: 'strikethrough_s', hint: 'Drag over the words to strike out' },
-      { id: 'comment', label: 'Comment', icon: 'comment', hint: 'Click where the comment should go' }
+      { id: 'comment', label: 'Comment', icon: 'comment', hint: 'Select the words to comment on, or click anywhere' }
     ]
   },
   {
@@ -49,8 +50,8 @@ const GROUPS: ToolGroup[] = [
     hint: 'Remove text and pictures for good',
     dangerTone: true,
     tools: [
-      { id: 'blackout', label: 'Blackout', icon: 'ink_marker', hint: 'Drag over text or images, to remove them and leave a box' },
-      { id: 'erase', label: 'Erase', icon: 'ink_eraser', hint: 'Drag over text or images, to remove them and leave no box' },
+      { id: 'blackout', label: 'Blackout', icon: 'ink_marker', hint: 'Select words, or drag a box elsewhere (Shift to start one on words). Leaves a box' },
+      { id: 'erase', label: 'Erase', icon: 'ink_eraser', hint: 'Select words, or drag a box elsewhere (Shift to start one on words). Leaves no box' },
       { id: 'search', label: 'Search', icon: 'person_search', hint: 'Find text or personal details, and mark them all' }
     ]
   }
@@ -62,7 +63,7 @@ const THEME_LABELS = { system: 'Theme: as the device', light: 'Theme: light', da
 @Component({
   selector: 'vl-ribbon-bar',
   standalone: true,
-  imports: [FormsModule, IconComponent, LogoComponent],
+  imports: [FormsModule, IconComponent, LogoComponent, SwatchesComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <header class="flex flex-none flex-col gap-1.5 px-3 pt-2.5 pb-1">
@@ -269,34 +270,23 @@ const THEME_LABELS = { system: 'Theme: as the device', light: 'Theme: light', da
 
           @if (current()!.id === 'highlight') {
             <span class="hidden h-3.5 w-px bg-line sm:block"></span>
-            <div class="flex items-center gap-1.5">
-              @for (swatch of markupColors; track swatch.hex) {
-                <button
-                  type="button"
-                  class="h-4 w-4 rounded-full border border-line"
-                  [style.background]="swatch.hex"
-                  [class.ring-2]="studio.markupColor() === swatch.hex"
-                  [class.ring-accent]="studio.markupColor() === swatch.hex"
-                  [class.ring-offset-1]="studio.markupColor() === swatch.hex"
-                  (click)="studio.markupColor.set(swatch.hex)"
-                  [title]="swatch.name"
-                  [attr.aria-label]="swatch.name"
-                  [attr.aria-pressed]="studio.markupColor() === swatch.hex"
-                ></button>
-              }
-            </div>
-            @if (studio.activeTool() !== 'comment' && studio.textSelection().length > 0) {
-              <!-- For words selected by finger or keyboard, or before this tool was chosen -->
-              <button
-                type="button"
-                id="btn-mark-selection"
-                class="vl-btn-primary px-3 py-1 text-xs"
-                (pointerdown)="$event.preventDefault()"
-                (click)="studio.markUpSelection()"
-              >
-                Mark selected words
-              </button>
-            }
+            <vl-swatches
+              [colors]="studio.activeTool() === 'underline' || studio.activeTool() === 'strikeout' ? lineColors : markupColors"
+              [value]="studio.markupColor()"
+              (picked)="studio.setMarkupColor($event)"
+            />
+          }
+          @if (selectionAction(); as action) {
+            <!-- For words selected by finger or keyboard, or before this tool was chosen -->
+            <button
+              type="button"
+              id="btn-mark-selection"
+              class="vl-btn-primary px-3 py-1 text-xs"
+              (pointerdown)="$event.preventDefault()"
+              (click)="studio.useSelection()"
+            >
+              {{ action }}
+            </button>
           }
 
           @if (studio.activeTool() === 'sign') {
@@ -350,9 +340,12 @@ const THEME_LABELS = { system: 'Theme: as the device', light: 'Theme: light', da
               <span class="text-ink-faint">Font</span>
               <select
                 class="rounded-full border border-line bg-canvas px-2.5 py-0.5 text-xs text-ink focus:border-accent focus:outline-none"
-                [ngModel]="studio.activeTextFont()"
+                [ngModel]="studio.textDraft()?.original ? 'Original' : (studio.textDraft()?.font ?? studio.activeTextFont())"
                 (ngModelChange)="setFont($event)"
               >
+                @if (studio.textDraft()?.kind === 'replace') {
+                  <option value="Original">Document's own</option>
+                }
                 <option value="Helv">Helvetica (Sans)</option>
                 <option value="TiRo">Times (Serif)</option>
                 <option value="Cour">Courier (Mono)</option>
@@ -362,11 +355,12 @@ const THEME_LABELS = { system: 'Theme: as the device', light: 'Theme: light', da
               <span class="text-ink-faint">Size</span>
               <input
                 type="number"
-                min="6"
-                max="72"
+                min="4"
+                max="144"
+                step="any"
                 class="w-14 rounded-full border border-line bg-canvas px-2 py-0.5 text-center text-xs text-ink focus:border-accent focus:outline-none"
-                [ngModel]="studio.activeTextSize()"
-                (ngModelChange)="studio.activeTextSize.set(+$event || 12)"
+                [ngModel]="size()"
+                (ngModelChange)="setSize(+$event || 12)"
               />
             </label>
             <label class="flex items-center gap-1.5">
@@ -374,12 +368,16 @@ const THEME_LABELS = { system: 'Theme: as the device', light: 'Theme: light', da
               <input
                 type="color"
                 class="h-5 w-6 cursor-pointer rounded border-0 bg-transparent p-0"
-                [ngModel]="studio.activeTextColor()"
-                (ngModelChange)="studio.activeTextColor.set($event)"
+                [ngModel]="(studio.textDraft()?.colorHex ?? studio.activeTextColor()).toLowerCase()"
+                (ngModelChange)="setInk($event)"
               />
             </label>
           }
-          <span class="hidden pr-1.5 text-ink-faint lg:inline">{{ currentTool()?.hint }}</span>
+          @if (lacking(); as lacking) {
+            <span class="pr-1.5 text-warn" role="status">{{ lacking }}</span>
+          } @else {
+            <span class="hidden pr-1.5 text-ink-faint lg:inline">{{ hint() }}</span>
+          }
         </div>
       }
     </header>
@@ -397,6 +395,37 @@ export class RibbonBarComponent {
 
   protected readonly groups = GROUPS;
   protected readonly markupColors = MARKUP_COLORS;
+  protected readonly lineColors = LINE_COLORS;
+  /** What would be done to the words selected, by the tool in hand. */
+  protected readonly selectionAction = computed(() => {
+    if (this.studio.textSelection().length === 0) return null;
+    switch (this.studio.activeTool()) {
+      case 'highlight':
+      case 'underline':
+      case 'strikeout':
+        return 'Mark selected words';
+      case 'comment':
+        return 'Comment on selected words';
+      case 'blackout':
+      case 'erase':
+        return 'Redact selected words';
+      default:
+        return null;
+    }
+  });
+  protected readonly hint = computed(() => {
+    const draft = this.studio.textDraft();
+    if (!draft) return this.currentTool()?.hint;
+    return draft.kind === 'replace' ? 'Enter to finish, Esc to leave it as it was' : 'Click away to finish, Esc to drop it';
+  });
+  /** Said when a look-alike font will be used, and why. */
+  protected readonly lacking = computed(() => {
+    const draft = this.studio.textDraft();
+    if (!draft?.original || !draft.missing) return null;
+    return draft.missing.length > 8
+      ? "The document's own font cannot be reused here. A look-alike will be used."
+      : `The document's own font has no ${[...draft.missing].join(' ')}. A look-alike will be used.`;
+  });
   protected readonly current = computed(
     () => GROUPS.find((g) => g.id === this.studio.activeTool() || g.tools.some((t) => t.id === this.studio.activeTool())) ?? null
   );
@@ -414,8 +443,24 @@ export class RibbonBarComponent {
   }
 
   protected setFont(font: string): void {
-    if (font === 'Helv' || font === 'TiRo' || font === 'Cour') {
-      this.studio.activeTextFont.set(font as PdfFontFamily);
-    }
+    const draft = this.studio.textDraft();
+    if (font === 'Original') this.studio.changeText({ original: true });
+    else if (draft) this.studio.changeText({ font: font as PdfFontFamily, original: false });
+    if (font !== 'Original' && draft?.kind !== 'replace') this.studio.activeTextFont.set(font as PdfFontFamily);
+    // Back to the words being typed.
+    document.getElementById('text-draft')?.focus({ preventScroll: true });
+  }
+
+  // While a line is open these set that line, and otherwise what is added next.
+  protected readonly size = computed(() => Math.round((this.studio.textDraft()?.fontSize ?? this.studio.activeTextSize()) * 10) / 10);
+
+  protected setSize(fontSize: number): void {
+    if (this.studio.textDraft()) this.studio.changeText({ fontSize });
+    if (this.studio.textDraft()?.kind !== 'replace') this.studio.activeTextSize.set(fontSize);
+  }
+
+  protected setInk(colorHex: string): void {
+    if (this.studio.textDraft()) this.studio.changeText({ colorHex });
+    if (this.studio.textDraft()?.kind !== 'replace') this.studio.activeTextColor.set(colorHex);
   }
 }

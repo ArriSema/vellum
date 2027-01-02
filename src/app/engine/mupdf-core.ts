@@ -428,8 +428,10 @@ export class MuPdfCore {
   }
 
   /** Highlights, underlines or strikes out words: one annotation on each page they are on. */
-  addMarkup(kind: MarkupKind, spans: TextSpan[], colorHex: string): EngineState {
+  /** Marks up words, with a comment on them if given one. Over several pages, the comment goes with the first. */
+  addMarkup(kind: MarkupKind, spans: TextSpan[], colorHex: string, contents = ''): EngineState {
     return this.edit((doc) => {
+      let comment = contents;
       for (const pageIndex of new Set(spans.map((s) => s.pageIndex))) {
         const page = doc.loadPage(pageIndex);
         const { lines } = this.walkPageStructure(page, pageIndex);
@@ -446,6 +448,8 @@ export class MuPdfCore {
         const annot = page.createAnnotation(kind);
         annot.setQuadPoints(quads);
         annot.setColor(hexToRgbUnit(colorHex));
+        if (comment) annot.setContents(comment);
+        comment = '';
         annot.update();
       }
     });
@@ -657,22 +661,10 @@ export class MuPdfCore {
       const texts = lines.map((line) => normaliseText(line.text));
 
       const push = (lineIndex: number, start: number, end: number) => {
-        const line = lines[lineIndex];
-        const slice = line.chars.slice(start, end).filter((c) => c.ch.trim().length > 0);
-        if (slice.length === 0) return;
-        const text = line.text;
-        const rect = unionRects(slice.map((c) => c.rect));
-        const pad = 1.25;
-        const ctxStart = Math.max(0, start - 22);
-        const ctxEnd = Math.min(text.length, end + 22);
-        matches.push({
-          id: `m-${pageIndex}-${matchCounter++}`,
-          pageIndex,
-          text: text.slice(start, end).trim(),
-          context: (ctxStart > 0 ? '…' : '') + text.slice(ctxStart, ctxEnd).trim() + (ctxEnd < text.length ? '…' : ''),
-          rect: [Math.max(0, rect[0] - pad), Math.max(0, rect[1] - pad), rect[2] + pad, rect[3] + pad],
-          textRects: glyphCores(slice)
-        });
+        const match = matchOf(lines[lineIndex], pageIndex, start, end, `m-${pageIndex}-${matchCounter}`);
+        if (!match) return;
+        matchCounter++;
+        matches.push(match);
       };
 
       lines.forEach((_line, i) => {
@@ -694,6 +686,17 @@ export class MuPdfCore {
     }
 
     return matches;
+  }
+
+  /** Where the words selected are: one match for each line, as if they had been searched for. */
+  locateSpans(spans: TextSpan[]): SearchMatch[] {
+    const doc = this.requireDoc();
+    return [...new Set(spans.map((s) => s.pageIndex))].flatMap((pageIndex) => {
+      const { lines } = this.walkPageStructure(doc.loadPage(pageIndex), pageIndex);
+      return spans
+        .filter((s) => s.pageIndex === pageIndex && lines[s.line])
+        .flatMap((s) => matchOf(lines[s.line], pageIndex, s.start, s.end, `s-${pageIndex}-${s.line}`) ?? []);
+    });
   }
 
   /**
@@ -726,7 +729,7 @@ export class MuPdfCore {
       const leaks = this.findLeaks(marks);
 
       // Opened afresh, as the check above left pages loaded with their comments.
-      this.drawOverlays(this.mupdf.Document.openDocument(this.currentBytes, 'application/pdf').asPDF()!, marks, edits, signed);
+      this.drawOverlays(this.mupdf.Document.openDocument(this.currentBytes, 'application/pdf').asPDF()!, marks, edits.filter((e) => e.text.trim()), signed);
       const bytes = this.commitAndReload(this.requireDoc());
       const verification = this.report(marks, terms, leaks, sanitize);
       return { summary: this.getSummary(), bytes, verification };
@@ -1572,6 +1575,25 @@ function assertReadable(doc: MuPdfNamespace.Document): void {
 /** Special spaces and hyphens as plain ones, one for one, so that places in the text do not move. */
 function normaliseText(text: string): string {
   return text.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, ' ').replace(/[\u2010\u2011]/g, '-');
+}
+
+/** Some of a line's letters, as a match: where they are and what stands around them. */
+function matchOf(line: LineEntry, pageIndex: number, start: number, end: number, id: string): SearchMatch | null {
+  const slice = line.chars.slice(start, end).filter((c) => c.ch.trim().length > 0);
+  if (slice.length === 0) return null;
+  const text = line.text;
+  const rect = unionRects(slice.map((c) => c.rect));
+  const pad = 1.25;
+  const ctxStart = Math.max(0, start - 22);
+  const ctxEnd = Math.min(text.length, end + 22);
+  return {
+    id,
+    pageIndex,
+    text: text.slice(start, end).trim(),
+    context: (ctxStart > 0 ? '…' : '') + text.slice(ctxStart, ctxEnd).trim() + (ctxEnd < text.length ? '…' : ''),
+    rect: [Math.max(0, rect[0] - pad), Math.max(0, rect[1] - pad), rect[2] + pad, rect[3] + pad],
+    textRects: glyphCores(slice)
+  };
 }
 
 /** The middle of each letter's box: enough for MuPDF to remove that letter, too little to touch those around it. */

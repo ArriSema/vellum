@@ -199,13 +199,13 @@ export class PdfCanvasComponent {
         this.studio.textSelection.set(selectedSpans(el));
       };
       document.addEventListener('selectionchange', onSelection);
-      // With a mouse or pen, words are marked as soon as they are let go. A finger first adjusts the selection's handles.
+      // With a mouse or pen, words are marked up, commented on or redacted as soon as they are let go. A finger first adjusts the selection's handles.
       const onRelease = (event: PointerEvent) => {
         if (event.pointerType === 'touch' || !dragged) return;
         dragged = false;
         window.setTimeout(() => {
           this.studio.textSelection.set(selectedSpans(el));
-          void this.studio.markUpSelection();
+          void this.studio.useSelection();
         });
       };
       let dragged = false;

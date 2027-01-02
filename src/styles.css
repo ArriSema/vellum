@@ -318,6 +318,48 @@
   top: 0;
 }
 
+/* Words typed over the page, or waiting to be applied: no box, only a line round them. See src/app/editor/text-look.ts */
+.vl-text-edit {
+  position: absolute;
+  width: max-content;
+  min-width: 2px;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  outline: 1px dashed rgb(43 95 168 / 0.55);
+  outline-offset: 2px;
+}
+.vl-text-edit:hover,
+.vl-text-edit--selected {
+  outline: 1px solid rgb(43 95 168);
+}
+.vl-text-edit--typing {
+  z-index: 30;
+  outline: 1px solid rgb(43 95 168 / 0.55);
+}
+.vl-text-edit textarea {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  outline: none;
+  resize: none;
+  overflow: hidden;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  white-space: inherit;
+  overflow-wrap: inherit;
+}
+
+.vl-any-colour {
+  background: conic-gradient(#e5675e, #ffd54a, #8fd694, #8ebbf0, #b48ee0, #e5675e);
+}
+
 /* A form field: a tint that says it can be filled in, until it is typed in. */
 .vl-field {
   @apply block h-full w-full rounded-sm border-0 bg-accent/10 px-0.5 py-0 text-transparent outline-none transition-colors hover:bg-accent/20;

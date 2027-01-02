@@ -4,6 +4,7 @@ import {
   DEFAULT_SANITIZE_OPTIONS,
   DocumentSummary,
   FormField,
+  LINE_COLORS,
   MARKUP_COLORS,
   MarkupKind,
   PageNote,
@@ -52,8 +53,13 @@ type EngineResult = { summary: DocumentSummary; bytes: Uint8Array };
 
 type StagedKind = 'mark' | 'text' | 'signature';
 
-/** A comment being written. One not yet in the file has no index. */
-export type NoteDraft = Omit<PageNote, 'index'> & { index?: number };
+/** A comment being written. One not yet in the file has no index, and may be on words: where they are, for each line. */
+export type NoteDraft = Omit<PageNote, 'index'> & { index?: number; saved: string; spans?: TextSpan[]; on?: SearchMatch[] };
+
+type MarkupTool = 'highlight' | 'underline' | 'strikeout' | 'comment';
+
+/** What a draft says and how, to compare. */
+const gist = (d: Omit<TextDraft, 'caret'>) => JSON.stringify([d.text.trimEnd(), d.font, d.fontSize, d.colorHex, !!d.original]);
 
 const MARKUP_KINDS: Partial<Record<ToolMode, MarkupKind>> = { highlight: 'Highlight', underline: 'Underline', strikeout: 'StrikeOut' };
 
@@ -118,7 +124,14 @@ export class PdfStudioService {
   readonly signing = signal(false);
 
   // Mark-up and form fields, which are written to the file at once
-  readonly markupColor = signal<string>(MARKUP_COLORS[0].hex);
+  private readonly markupColors = signal<Record<MarkupTool, string>>({
+    highlight: MARKUP_COLORS[0].hex,
+    underline: LINE_COLORS[0].hex,
+    strikeout: LINE_COLORS[0].hex,
+    comment: MARKUP_COLORS[0].hex
+  });
+  /** The colour of the tool in hand: each keeps its own. */
+  readonly markupColor = computed<string>(() => this.markupColors()[this.activeTool() as MarkupTool] ?? MARKUP_COLORS[0].hex);
   readonly textSelection = signal<TextSpan[]>([]);
   readonly noteDraft = signal<NoteDraft | null>(null);
   /** Something typed in a field that has not reached the file yet. */
@@ -175,9 +188,20 @@ export class PdfStudioService {
   readonly metadata = computed<PdfMetadata | null>(() => this.summary()?.metadata ?? null);
   readonly canUndo = computed(() => this.undoStack().length > 0);
   readonly canRedo = computed(() => this.redoStack().length > 0);
-  readonly pendingCount = computed(() => this.redactions().length + this.textEdits().length + this.signatures().length);
+  /** Whether words being typed would add to what is staged. */
+  private readonly drafting = computed(() => {
+    const d = this.textDraft();
+    return !!d && !d.editingId && (d.kind === 'add' ? d.text.trim() !== '' : gist(d) !== d.was);
+  });
+  private readonly commenting = computed(() => {
+    const note = this.noteDraft();
+    return !!note && note.contents.trim() !== note.saved.trim();
+  });
+  readonly pendingCount = computed(
+    () => this.redactions().length + this.textEdits().length + this.signatures().length + (this.drafting() ? 1 : 0)
+  );
   /** Work that closing the document would lose. */
-  readonly unsaved = computed(() => this.pendingCount() > 0 || this.typing() || this.currentBytes() !== this.keptBytes());
+  readonly unsaved = computed(() => this.pendingCount() > 0 || this.typing() || this.commenting() || this.currentBytes() !== this.keptBytes());
 
   /** What to keep in case the window closes. Not for an unlocked PDF: a copy would be one without its password. */
   readonly draft = computed<Draft | null>(() => {
@@ -325,6 +349,8 @@ export class PdfStudioService {
   }
 
   setTool(tool: ToolMode): void {
+    this.finishText();
+    void this.finishNote();
     // Search shows the same matches in its own panel.
     if (tool === 'search') this.findOpen.set(false);
     else if (tool === 'pages' && this.findOpen()) this.closeFind();
@@ -425,6 +451,38 @@ export class PdfStudioService {
 
   // --- Staged Text Edits ---
 
+  /** Opens words for typing where they stand, once any being typed are put away. */
+  startText(draft: Omit<TextDraft, 'was'>): void {
+    this.finishText();
+    // Or the Delete key would still be for the last one.
+    this.select(null);
+    this.textDraft.set({ ...draft, was: gist(draft) });
+    this.checkLetters();
+  }
+
+  changeText(change: Partial<Pick<TextDraft, 'text' | 'font' | 'fontSize' | 'colorHex' | 'original'>>): void {
+    this.textDraft.update((d) => (d ? { ...d, ...change } : null));
+    this.checkLetters();
+  }
+
+  /** Stages the words being typed. A line left as it was is left alone, and one left empty is taken out. */
+  finishText(): void {
+    const draft = this.textDraft();
+    if (!draft) return;
+    this.textDraft.set(null);
+    if (gist(draft) === draft.was) return;
+    const { editingId, was, caret, ...edit } = draft;
+    const item = { ...edit, text: edit.text.trimEnd() };
+    const empty = !item.text.trim();
+    if (empty && item.kind === 'add') {
+      if (editingId) this.removeTextEdit(editingId);
+    } else if (editingId) {
+      this.updateTextEdit(editingId, item);
+    } else {
+      this.addTextEdit(item);
+    }
+  }
+
   addTextEdit(edit: Omit<TextEditItem, 'id'>): TextEditItem {
     this.pushUndo();
     const item: TextEditItem = {
@@ -511,7 +569,7 @@ export class PdfStudioService {
     }
   }
 
-  stageMatchesForRedaction(matches: SearchMatch[], mode: RedactionMode): void {
+  stageMatchesForRedaction(matches: SearchMatch[], mode: RedactionMode, source: RedactionMark['source'] = 'search'): void {
     // A match already staged is not staged twice.
     const fresh = matches.filter(
       (m) => !this.redactions().some((r) => r.pageIndex === m.pageIndex && r.rect.every((v, i) => v === m.rect[i]))
@@ -528,12 +586,14 @@ export class PdfStudioService {
       mode,
       colorHex: mode === 'blackout' ? this.blackoutColor() : '#FFFFFF',
       label: mode === 'blackout' ? this.blackoutLabel() : '',
-      source: 'search',
+      source,
       matchedText: m.text,
       textRects: m.textRects
     }));
     this.redactions.update((list) => [...list, ...newMarks]);
     this.lastVerification.set(null);
+    // Selecting words shows its own result.
+    if (source === 'manual') return;
     this.toast.show(
       `Staged ${newMarks.length} ${newMarks.length === 1 ? 'mark' : 'marks'}. Nothing is removed until you apply.`,
       'success'
@@ -545,6 +605,7 @@ export class PdfStudioService {
   /** Applies everything staged. Returns what the check found, or null if nothing was applied. */
   async applyPendingChanges(): Promise<VerificationReport | null> {
     if (!this.hasDocument()) return null;
+    this.finishText();
     const redactions = this.redactions();
     const textEdits = this.textEdits();
     const signatures = this.signatures();
@@ -588,6 +649,7 @@ export class PdfStudioService {
   // --- Page Management ---
 
   async rotatePage(pageIndex: number, deltaDegrees: 90 | -90): Promise<void> {
+    this.finishText();
     if ([...this.textEdits(), ...this.signatures()].some((e) => e.pageIndex === pageIndex)) {
       this.toast.show('Apply or remove the text and signatures staged on this page before turning it.', 'info');
       return;
@@ -712,7 +774,10 @@ export class PdfStudioService {
     return this.filling;
   }
 
+  /** Waits for what has been typed, in the page or a field, to be taken in. */
   private async settle(): Promise<void> {
+    this.finishText();
+    await this.finishNote();
     let seen: Promise<void>;
     do {
       seen = this.filling;
@@ -722,13 +787,34 @@ export class PdfStudioService {
 
   // --- Mark-up ---
 
-  /** Marks up the words selected, with the tool in hand. */
-  async markUpSelection(): Promise<void> {
+  setMarkupColor(colorHex: string): void {
+    this.markupColors.update((colors) => ({ ...colors, [this.activeTool()]: colorHex }));
+    // A comment not written yet takes it too.
+    this.noteDraft.update((note) => (note && note.index === undefined ? { ...note, colorHex } : note));
+  }
+
+  /** Does to the words selected what the tool in hand is for: marks them up, opens a comment on them or redacts them. */
+  async useSelection(): Promise<void> {
     const spans = this.textSelection();
-    const kind = MARKUP_KINDS[this.activeTool()];
-    if (!kind || spans.length === 0) return;
+    const tool = this.activeTool();
+    const kind = MARKUP_KINDS[tool];
+    const redacting = tool === 'blackout' || tool === 'erase';
+    if ((!kind && !redacting && tool !== 'comment') || spans.length === 0 || this.busy()) return;
     this.textSelection.set([]);
     document.getSelection()?.removeAllRanges();
+    if (!kind) {
+      await this.finishNote();
+      const version = this.version();
+      const on = await this.callWorker<SearchMatch[]>({ type: 'locateSpans', spans }).catch(() => []);
+      if (on.length === 0 || version !== this.version() || tool !== this.activeTool()) return;
+      if (redacting) {
+        this.stageMatchesForRedaction(on, tool, 'manual');
+        return;
+      }
+      const { pageIndex, rect } = on.filter((m) => m.pageIndex === on[0].pageIndex).at(-1)!;
+      this.noteDraft.set({ pageIndex, type: 'Highlight', rect, areas: [], contents: '', saved: '', colorHex: this.markupColor(), spans, on });
+      return;
+    }
     await this.change('Marking up…', async () => {
       this.accept(await this.callWorker<EngineResult>({ type: 'addMarkup', kind, spans, colorHex: this.markupColor() }));
     });
@@ -736,14 +822,16 @@ export class PdfStudioService {
 
   async saveNote(note: NoteDraft): Promise<void> {
     this.noteDraft.set(null);
-    const { pageIndex, contents, colorHex } = note;
+    const { pageIndex, contents, colorHex, spans } = note;
     if (note.index === undefined && !contents.trim()) return;
     await this.change('Saving comment…', async () => {
       this.accept(
         await this.callWorker<EngineResult>(
-          note.index === undefined
-            ? { type: 'addComment', pageIndex, at: [note.rect[0], note.rect[1]], contents, colorHex }
-            : { type: 'changeNote', note: { pageIndex, index: note.index, type: note.type }, change: { contents, colorHex } }
+          spans
+            ? { type: 'addMarkup', kind: 'Highlight', spans, colorHex, contents }
+            : note.index === undefined
+              ? { type: 'addComment', pageIndex, at: [note.rect[0], note.rect[1]], contents, colorHex }
+              : { type: 'changeNote', note: { pageIndex, index: note.index, type: note.type }, change: { contents, colorHex } }
         )
       );
     });
@@ -757,8 +845,29 @@ export class PdfStudioService {
     });
   }
 
-  openNote(note: PageNote): void {
-    this.noteDraft.set({ ...note });
+  async openNote(note: PageNote): Promise<void> {
+    await this.finishNote();
+    this.noteDraft.set({ ...note, saved: note.contents });
+  }
+
+  /** Saves the comment being written, if it says something new, and puts it away. */
+  async finishNote(): Promise<void> {
+    const note = this.noteDraft();
+    if (note && this.commenting()) await this.saveNote(note);
+  }
+
+  /** Changes the colour of a comment or of what is marked up: at once, if it is in the file. */
+  async recolourNote(colorHex: string): Promise<void> {
+    const note = this.noteDraft();
+    if (!note || this.busy()) return;
+    this.noteDraft.set({ ...note, colorHex, saved: note.index === undefined ? note.saved : note.contents });
+    if (note.index === undefined || note.colorHex === colorHex) return;
+    const { pageIndex, index, type, contents } = note;
+    await this.change('Changing colour…', async () => {
+      this.accept(
+        await this.callWorker<EngineResult>({ type: 'changeNote', note: { pageIndex, index, type }, change: { contents, colorHex } })
+      );
+    });
   }
 
   // --- Signatures ---
@@ -1035,6 +1144,7 @@ export class PdfStudioService {
   /** Takes the last entry of one history and puts where we are now on the other. */
   private async step(from: WritableSignal<HistorySnapshot[]>, to: WritableSignal<HistorySnapshot[]>): Promise<void> {
     await this.settle();
+    this.noteDraft.set(null);
     const snap = from().at(-1);
     const now = this.snapshot();
     if (!snap || !now || this.busy()) return;
