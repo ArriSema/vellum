@@ -170,7 +170,7 @@ describe('MuPdfCore — True Redaction & PDF Editing Engine', () => {
     core.loadSampleDocument();
 
     // Rotate page 0
-    const rotated = core.rotatePage(0, 90);
+    const rotated = core.turnPages([{ pageIndex: 0, by: 90 }]);
     expect(rotated.summary.pages[0].rotation).toBe(90);
 
     // Duplicate page 0 -> 4 pages
@@ -426,8 +426,8 @@ describe('documents and pages', () => {
   it('makes a duplicate that is a page of its own', () => {
     const core = load(pdf(line(700, 'SECRET')));
     core.duplicatePage(0);
-    expect(core.rotatePage(0, 90).summary.pages.map((p) => p.rotation)).toEqual([90, 0]);
-    core.rotatePage(0, -90);
+    expect(core.turnPages([{ pageIndex: 0, by: 90 }]).summary.pages.map((p) => p.rotation)).toEqual([90, 0]);
+    core.turnPages([{ pageIndex: 0, by: -90 }]);
     core.applyEditsAndRedactions([region([50, 75, 250, 105])], []);
     expect(core.extractPageText(0)).not.toContain('SECRET');
     expect(core.extractPageText(1)).toContain('SECRET');
@@ -484,7 +484,7 @@ describe('documents and pages', () => {
     core.loadBytes(locked, 'right');
     expect(core.extractPageText(0)).toContain('Behind the lock');
     expect(open(core.getBytes()).needsPassword()).toBe(false);
-    expect(open(core.rotatePage(0, 90).bytes).needsPassword()).toBe(false);
+    expect(open(core.turnPages([{ pageIndex: 0, by: 90 }]).bytes).needsPassword()).toBe(false);
   });
 
   it('gives links and bookmarks their places, and leaves out links that a reader should not follow', () => {
@@ -628,6 +628,26 @@ describe('documents and pages', () => {
     expect(core.getPageStructure(0).lines.map((l) => l.text)).toEqual(['Keep this']);
   });
 
+  it('tells pages whose words lie sideways or upside down, and turns them to read across', () => {
+    const words = 'Enough words on this line for it to be told which way up it is';
+    const at = (matrix: string, text = words) => `BT /F1 12 Tf ${matrix} Tm (${text}) Tj ET\n`;
+    const way = (content: string) => load(pdf(content)).findTurned(0, 9);
+    expect(way(at('1 0 0 1 60 700'))).toEqual([]);
+    expect(way(at('0 -1 1 0 60 700'))).toEqual([{ pageIndex: 0, by: -90 }]);
+    expect(way(at('-1 0 0 -1 500 700'))).toEqual([{ pageIndex: 0, by: 180 }]);
+    // A page number the other way up does not matter; half the page does, and too few words say nothing.
+    const side = at('0 1 -1 0 60 100');
+    expect(way(side + at('1 0 0 1 60 700', 'Page 7'))).toEqual([{ pageIndex: 0, by: 90 }]);
+    expect(way(side + at('1 0 0 1 60 700'))).toEqual([]);
+    expect(way(at('0 1 -1 0 60 100', 'Draft'))).toEqual([]);
+
+    const core = load(pdf(side));
+    core.turnPages(core.findTurned(0, 9));
+    expect(core.findTurned(0, 9)).toEqual([]);
+    expect(core.getSummary().pages[0].width).toBeGreaterThan(core.getSummary().pages[0].height);
+    expect(core.getPageStructure(0).lines[0]).toMatchObject({ text: words, angle: 0 });
+  });
+
   it('keeps mark-up through a redaction elsewhere, and takes out the mark-up under one', () => {
     const core = load(pdf(line(700, 'Secret') + line(600, 'Public')));
     core.addMarkup('Highlight', [{ pageIndex: 0, line: 0, start: 0, end: 6 }], '#FFD54A');
@@ -681,7 +701,7 @@ describe('documents and pages', () => {
     const image = new Uint8Array(picture.asPNG());
     for (const turn of [0, 1]) {
       const core = load(pdf('0 1 0 rg 0 0 612 792 re f'));
-      if (turn) core.rotatePage(0, 90);
+      if (turn) core.turnPages([{ pageIndex: 0, by: 90 }]);
       const { summary } = core.applyEditsAndRedactions([], [], DEFAULT_SANITIZE_OPTIONS, [
         { id: 's', pageIndex: 0, rect: [100, 100, 200, 150], image, url: '' }
       ]);

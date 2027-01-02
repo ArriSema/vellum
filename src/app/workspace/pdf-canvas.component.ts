@@ -16,7 +16,7 @@ import {
 import { PagePlace } from '../engine/pdf-models';
 import { PdfStudioService } from '../engine/pdf-worker.service';
 import { FindBarComponent } from '../reader/find-bar.component';
-import { PageLayout, layOutPages, pageAt } from '../reader/page-layout';
+import { PageLayout, layOutPages, openingZoom, pageAt } from '../reader/page-layout';
 import { selectedSpans, steadySelection } from '../reader/text-layer';
 import { IconComponent } from '../ui/icon/icon.component';
 import { PageViewComponent } from './page-view.component';
@@ -66,22 +66,38 @@ interface Anchor {
         <vl-find-bar class="absolute right-4 top-3 z-40 max-w-[calc(100%-2rem)]" />
       }
 
-      <!-- A scan: its words cannot be selected or found until they are read -->
-      @if (studio.pictures().length > 0 && !studio.picturesDismissed() && !studio.reading() && !studio.findOpen()) {
-        <div
-          class="absolute left-1/2 top-3 z-30 flex w-max max-w-[calc(100%-1.5rem)] -translate-x-1/2 items-center gap-2 rounded-2xl border border-line bg-surface px-3 py-1.5 text-xs text-ink-soft shadow-lg"
-          role="status"
-        >
-          <vl-icon name="document_scanner" [size]="16" class="text-accent" />
-          <span>{{ studio.pictures().length === 1 ? '1 page is a picture' : studio.pictures().length + ' pages are pictures' }} of text, and cannot be searched.</span>
-          <button type="button" id="btn-read-scan" class="vl-btn-primary whitespace-nowrap py-1 text-xs" [disabled]="studio.busy()" (click)="studio.readPictures()">
-            Recognise text
-          </button>
-          <button type="button" class="vl-icon-btn h-6 w-6" (click)="studio.picturesDismissed.set(true)" aria-label="Dismiss" title="Dismiss">
-            <vl-icon name="close" [size]="14" />
-          </button>
-        </div>
-      }
+      <div class="absolute left-1/2 top-3 z-30 flex w-max max-w-[calc(100%-1.5rem)] -translate-x-1/2 flex-col items-center gap-2">
+        <!-- A scan: its words cannot be selected or found until they are read -->
+        @if (studio.pictures().length > 0 && !studio.picturesDismissed() && !studio.reading() && !studio.findOpen()) {
+          <div
+            class="flex max-w-full items-center gap-2 rounded-2xl border border-line bg-surface px-3 py-1.5 text-xs text-ink-soft shadow-lg"
+            role="status"
+          >
+            <vl-icon name="document_scanner" [size]="16" class="text-accent" />
+            <span>{{ studio.pictures().length === 1 ? '1 page is a picture' : studio.pictures().length + ' pages are pictures' }} of text, and cannot be searched.</span>
+            <button type="button" id="btn-read-scan" class="vl-btn-primary whitespace-nowrap py-1 text-xs" [disabled]="studio.busy()" (click)="studio.readPictures()">
+              Recognise text
+            </button>
+            <button type="button" class="vl-icon-btn h-6 w-6" (click)="studio.picturesDismissed.set(true)" aria-label="Dismiss" title="Dismiss">
+              <vl-icon name="close" [size]="14" />
+            </button>
+          </div>
+        }
+
+        <!-- Words lying on their side, or upside down -->
+        @if (studio.turned().length > 0 && !studio.turnedDismissed() && !studio.reading() && !studio.findOpen()) {
+          <div class="flex max-w-full items-center gap-2 rounded-2xl border border-line bg-surface px-3 py-1.5 text-xs text-ink-soft shadow-lg" role="status">
+            <vl-icon name="rotate_right" [size]="16" class="text-accent" />
+            <span>{{ studio.turned().length === 1 ? 'Page ' + (studio.turned()[0].pageIndex + 1) + ' is' : studio.turned().length + ' pages are' }} not the right way up.</span>
+            <button type="button" id="btn-turn-upright" class="vl-btn-primary whitespace-nowrap py-1 text-xs" [disabled]="studio.busy()" (click)="studio.turnUpright()">
+              Turn upright
+            </button>
+            <button type="button" class="vl-icon-btn h-6 w-6" (click)="studio.turnedDismissed.set(true)" aria-label="Dismiss" title="Dismiss">
+              <vl-icon name="close" [size]="14" />
+            </button>
+          </div>
+        }
+      </div>
 
       <!-- Quiet floating pager and zoom -->
       <div
@@ -229,7 +245,7 @@ export class PdfCanvasComponent {
       const page = untracked(this.studio.activePage);
       if (!fit || !page || width === 0) return;
       const across = (width - 2 * margin) / page.width;
-      const zoom = fit === 'width' ? across : fit === 'page' ? Math.min(across, (height - 32) / page.height) : Math.min(1.2, across);
+      const zoom = fit === 'width' ? across : fit === 'page' ? Math.min(across, (height - 32) / page.height) : openingZoom(page, untracked(this.studio.pages), width - 2 * margin);
       this.studio.applyZoom(Math.floor(zoom * 100) / 100);
     });
 

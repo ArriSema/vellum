@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { PAGE_GAP, layOutPages, pageAt } from './page-layout';
+import { PAGE_GAP, layOutPages, openingZoom, pageAt } from './page-layout';
 
 const pages = [
   { width: 600, height: 800 },
@@ -28,5 +28,16 @@ describe('page layout', () => {
       expect(pageAt(l, l.tops[i] + l.heights[i] + PAGE_GAP - 1)).toBe(i);
     }
     expect(pageAt(l, 1e6)).toBe(2);
+  });
+});
+
+describe('openingZoom', () => {
+  const [tall, wide, poster] = [{ width: 595 }, { width: 842 }, { width: 3000 }];
+  it('fits landscape pages among upright ones, unless everything would be too small to read', () => {
+    expect(openingZoom(tall, [tall, tall], 2000)).toBe(1.2);
+    expect(openingZoom(tall, [tall, wide], 842)).toBe(1);
+    expect(openingZoom(tall, [tall, poster], 842)).toBe(1.2);
+    // On a phone, the page being read comes first.
+    expect(openingZoom(tall, [tall, wide], 357)).toBeCloseTo(0.6, 2);
   });
 });

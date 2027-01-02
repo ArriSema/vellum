@@ -10,6 +10,7 @@ import {
   PageNote,
   PageInfo,
   PagePlace,
+  PageTurn,
   PdfFontFamily,
   PdfMetadata,
   PdfRect,
@@ -177,6 +178,9 @@ export class PdfStudioService {
   /** Whether the offer to read them has been put away, for this document. */
   readonly picturesDismissed = signal(false);
   readonly reading = signal(false);
+  /** The pages whose words lie sideways or upside down, and whether the offer to turn them has been put away. */
+  readonly turned = signal<PageTurn[]>([]);
+  readonly turnedDismissed = signal(false);
 
   // History
   private readonly undoStack = signal<HistorySnapshot[]>([]);
@@ -232,7 +236,7 @@ export class PdfStudioService {
     this.initWorker();
     effect(() => {
       this.layoutVersion();
-      untracked(() => void this.findPictures());
+      untracked(() => void this.surveyPages());
     });
   }
 
@@ -650,20 +654,44 @@ export class PdfStudioService {
 
   async rotatePage(pageIndex: number, deltaDegrees: 90 | -90): Promise<void> {
     this.finishText();
-    if ([...this.textEdits(), ...this.signatures()].some((e) => e.pageIndex === pageIndex)) {
-      this.toast.show('Apply or remove the text and signatures staged on this page before turning it.', 'info');
+    await this.turnPages([{ pageIndex, by: deltaDegrees }]);
+  }
+
+  /** Turns the pages found lying sideways or upside down, so that they read across. */
+  async turnUpright(): Promise<void> {
+    this.finishText();
+    await this.turnPages(this.turned());
+  }
+
+  private async turnPages(turns: PageTurn[]): Promise<void> {
+    if (turns.some((t) => this.holdsPlaced(t.pageIndex))) {
+      this.toast.show('Apply or remove the text and signatures staged on the page before turning it.', 'info');
       return;
     }
-    const page = this.pages()[pageIndex];
-    if (!page) return;
-    await this.change('Rotating page…', async () => {
-      this.accept(await this.callWorker<EngineResult>({ type: 'rotatePage', pageIndex, deltaDegrees }), true);
-      // Staged marks turn with the page, to stay on what they were drawn over.
-      const turn = (r: PdfRect) => rotateRect(r, deltaDegrees, page.width, page.height);
-      this.redactions.update((list) =>
-        list.map((r) => (r.pageIndex === pageIndex ? { ...r, rect: turn(r.rect), textRects: r.textRects?.map(turn) } : r))
-      );
+    const before = this.pages();
+    if (turns.length === 0 || turns.some((t) => !before[t.pageIndex])) return;
+    await this.change(turns.length === 1 ? 'Turning page…' : 'Turning pages…', async () => {
+      this.accept(await this.callWorker<EngineResult>({ type: 'turnPages', turns }), true);
+      this.turnMarks(turns, before);
     });
+  }
+
+  /** Whether text or a signature is staged on a page, which could not turn with it. */
+  private holdsPlaced(pageIndex: number): boolean {
+    return [...this.textEdits(), ...this.signatures()].some((e) => e.pageIndex === pageIndex);
+  }
+
+  /** Staged marks turn with their page, to stay on what they were drawn over. */
+  private turnMarks(turns: PageTurn[], before: PageInfo[]): void {
+    this.redactions.update((list) =>
+      list.map((mark) => {
+        const by = turns.find((t) => t.pageIndex === mark.pageIndex)?.by;
+        if (!by) return mark;
+        const { width, height } = before[mark.pageIndex];
+        const turn = (r: PdfRect) => rotateRect(r, by, width, height);
+        return { ...mark, rect: turn(mark.rect), textRects: mark.textRects?.map(turn) };
+      })
+    );
   }
 
   async movePage(fromIndex: number, toIndex: number): Promise<void> {
@@ -1024,20 +1052,27 @@ export class PdfStudioService {
 
   // --- Scans ---
 
-  /** Looks for pages that are pictures of text, a few at a time so that nothing waits for it. */
-  private async findPictures(): Promise<void> {
+  /** Looks for pages that are pictures of text or lie on their side, a few at a time so that nothing waits for it. */
+  private async surveyPages(): Promise<void> {
     const run = ++this.picturesRun;
-    const found: number[] = [];
+    const pictures: number[] = [];
+    const turned: PageTurn[] = [];
     const count = this.pages().length;
     // The pages in view are drawn first.
     await new Promise((done) => window.setTimeout(done, 400));
     for (let from = 0; from < count; from += SEARCH_PAGES) {
       if (run !== this.picturesRun) return;
-      const some = await this.callWorker<number[]>({ type: 'findPictures', fromPage: from, toPage: from + SEARCH_PAGES }).catch(() => []);
+      const some = await this.callWorker<{ pictures: number[]; turned: PageTurn[] }>({
+        type: 'surveyPages',
+        fromPage: from,
+        toPage: from + SEARCH_PAGES
+      }).catch(() => null);
       if (run !== this.picturesRun) return;
-      found.push(...some);
+      pictures.push(...(some?.pictures ?? []));
+      turned.push(...(some?.turned ?? []));
     }
-    this.pictures.set(found);
+    this.pictures.set(pictures);
+    this.turned.set(turned);
   }
 
   /** Reads the words in the pages that are pictures, and lays them unseen over the pages. */
@@ -1053,6 +1088,8 @@ export class PdfStudioService {
           throw new Error('Text recognition could not be loaded. It needs a connection the first time.');
         });
         const read: { pageIndex: number; lines: ScanLine[] }[] = [];
+        const turns: PageTurn[] = [];
+        const before = this.pages();
         for (const [i, pageIndex] of pages.entries()) {
           if (this.stopping) break;
           this.busyLabel.set(`Reading page ${pageIndex + 1} (${i + 1} of ${pages.length})`);
@@ -1060,15 +1097,20 @@ export class PdfStudioService {
           // As a 300 dpi scan has it, which is what the recogniser was made for.
           const scale = Math.min(300 / 72, 5000 / Math.max(width, height));
           const { png } = await this.callWorker<{ png: Uint8Array }>({ type: 'renderPage', pageIndex, scale });
-          const lines = await reader.read(png, scale);
+          const { lines, by } = await reader.read(png, scale, !this.holdsPlaced(pageIndex));
           if (lines.length > 0) read.push({ pageIndex, lines });
+          if (by) turns.push({ pageIndex, by });
         }
-        if (read.length > 0) this.accept(await this.callWorker<EngineResult>({ type: 'addScanText', pages: read }));
-        await this.findPictures();
+        if (read.length > 0) {
+          this.accept(await this.callWorker<EngineResult>({ type: 'addScanText', pages: read, turns }), turns.length > 0);
+          this.turnMarks(turns, before);
+        }
+        await this.surveyPages();
         if (!this.stopping) this.picturesDismissed.set(true);
         if (read.length > 0) {
           const pagesRead = read.length === 1 ? '1 page' : `${read.length} pages`;
-          this.toast.show(`Read ${pagesRead}. The words can now be searched, copied and redacted. Some may be misread.`, 'success', 7000);
+          const turned = turns.length === 0 ? '' : ` ${turns.length === 1 ? '1 was' : `${turns.length} were`} turned the right way up.`;
+          this.toast.show(`Read ${pagesRead}.${turned} The words can now be searched, copied and redacted. Some may be misread.`, 'success', 7000);
         } else if (!this.stopping) {
           this.toast.show('No words were found in those pictures.', 'info');
         }
@@ -1159,7 +1201,7 @@ export class PdfStudioService {
           snap.activePageIndex === this.activePageIndex();
         this.accept({ summary, bytes: snap.bytes }, !samePages);
         this.restore(snap);
-        if (samePages) void this.findPictures();
+        if (samePages) void this.surveyPages();
         else this.selectPage(snap.activePageIndex);
         await this.afterChange();
       });
@@ -1283,6 +1325,7 @@ export class PdfStudioService {
     this.redactionSaved = false;
     this.unlocked.set(false);
     this.picturesDismissed.set(false);
+    this.turnedDismissed.set(false);
     this.redacted.set(false);
     this.summary.set(summary);
     this.activePageIndex.set(0);

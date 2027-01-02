@@ -85,11 +85,16 @@ import { IconComponent } from '../ui/icon/icon.component';
             >
               <button
                 type="button"
-                class="relative mb-3 overflow-hidden rounded-xl border border-line/60 bg-white"
+                class="relative mb-3 flex items-center justify-center overflow-hidden rounded-xl border border-line/60 bg-canvas"
+                [style.aspect-ratio]="frame()"
                 (click)="openPage(page.index)"
                 title="Open page in editor"
               >
-                <vl-page-image class="aspect-[3/4] w-full" [pageIndex]="page.index" [scale]="480 / page.width" />
+                <vl-page-image
+                  class="bg-white shadow-sm"
+                  [style.aspect-ratio]="page.width / page.height"
+                  [style.width.%]="Math.min(100, (100 * page.width) / page.height / frame())"
+                  [pageIndex]="page.index" [scale]="480 / page.width" />
               </button>
 
               <div class="mb-2 flex items-center justify-between">
@@ -198,6 +203,12 @@ export class PageOrganizerComponent {
 
   protected readonly none: ReadonlySet<number> = new Set();
   /** Starts afresh whenever the pages change, as the numbers then mean other pages. */
+  protected readonly Math = Math;
+  /** The shape of every card's picture: that of the pages, or a square if some are upright and some wide. */
+  protected readonly frame = computed(() => {
+    const wide = this.studio.pages().filter((p) => p.width > p.height).length;
+    return wide === 0 ? 3 / 4 : wide === this.studio.pages().length ? 4 / 3 : 1;
+  });
   protected readonly selected = linkedSignal<number, ReadonlySet<number>>({ source: this.studio.layoutVersion, computation: () => this.none });
   protected readonly chosen = computed(() => [...this.selected()]);
   private lastToggled = 0;

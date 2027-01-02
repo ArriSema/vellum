@@ -31,6 +31,19 @@ export function layOutPages(
   return { zoom, tops, widths, heights, width: Math.max(viewportWidth, widest + 2 * margin), height: y - PAGE_GAP + BOTTOM };
 }
 
+/** Below this, words on an ordinary page are hard to read. */
+const READABLE = 0.6;
+
+/**
+ * The zoom a document opens at: no larger than usual, with the page open fitting across the room there is. Wider pages
+ * among the others, such as landscape ones, are fitted too unless that would make everything hard to read.
+ */
+export function openingZoom(page: { width: number }, pages: readonly { width: number }[], room: number): number {
+  const own = Math.min(1.2, room / page.width);
+  const all = room / pages.reduce((widest, p) => Math.max(widest, p.width), page.width);
+  return all >= READABLE ? Math.min(own, all) : own;
+}
+
 /** The page at a height in the column; a gap belongs to the page above it. */
 export function pageAt(layout: PageLayout, y: number): number {
   let low = 0;

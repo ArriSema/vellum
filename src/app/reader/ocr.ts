@@ -1,9 +1,12 @@
 import type { Page } from 'tesseract.js';
-import { ScanLine } from '../engine/pdf-models';
+import { PageTurn, ScanLine } from '../engine/pdf-models';
 
 export interface TextReader {
-  /** The words in a picture that was drawn at a scale, as places on the page itself. */
-  read(png: Uint8Array, scale: number): Promise<ScanLine[]>;
+  /**
+   * The words in a picture that was drawn at a scale, as places on the page itself. If it makes sense only on its side
+   * or upside down, also how far to turn the page, and the places are those on the page once turned.
+   */
+  read(png: Uint8Array, scale: number, mayTurn: boolean): Promise<{ lines: ScanLine[]; by: PageTurn['by'] | null }>;
   close(): Promise<unknown>;
 }
 
@@ -19,12 +22,47 @@ export async function startReader(): Promise<TextReader> {
     cacheMethod: 'none'
   });
   return {
-    read: async (png, scale) => {
-      const { data } = await worker.recognize(new Blob([new Uint8Array(png)], { type: 'image/png' }), {}, { blocks: true, text: false });
-      return linesOf(data.blocks, scale);
+    read: async (png, scale, mayTurn) => {
+      const picture = new Blob([new Uint8Array(png)], { type: 'image/png' });
+      const blocksOf = async (image: Blob) => (await worker.recognize(image, {}, { blocks: true, text: false })).data.blocks;
+      const upright = await blocksOf(picture);
+      const sure = sureOf(upright);
+      if (mayTurn && sure.letters < 0.6 * sure.of) {
+        // Mostly guesses. Tried the other ways at half the size, which is enough to tell.
+        let best: PageTurn['by'] | null = null;
+        let most = Math.max(20, 2 * sure.letters);
+        for (const by of [90, -90, 180] as const) {
+          const found = sureOf(await blocksOf(await turnedPicture(picture, by, 0.5)));
+          if (found.letters > most && found.letters >= 0.6 * found.of) [best, most] = [by, found.letters];
+        }
+        if (best) return { lines: linesOf(await blocksOf(await turnedPicture(picture, best, 1)), scale), by: best };
+      }
+      return { lines: linesOf(upright, scale), by: null };
     },
     close: () => worker.terminate()
   };
+}
+
+/** How many letters were read, and how many of them in words the recogniser is sure of. */
+export function sureOf(blocks: Page['blocks']): { letters: number; of: number } {
+  const words = (blocks ?? []).flatMap((b) => b.paragraphs).flatMap((p) => p.lines).flatMap((l) => l.words);
+  const count = (list: typeof words) => list.reduce((sum, w) => sum + w.text.length, 0);
+  return { letters: count(words.filter((w) => w.confidence >= 70)), of: count(words) };
+}
+
+async function turnedPicture(picture: Blob, by: PageTurn['by'], scale: number): Promise<Blob> {
+  const image = await createImageBitmap(picture);
+  const [w, h] = [Math.round(image.width * scale), Math.round(image.height * scale)];
+  const canvas = document.createElement('canvas');
+  [canvas.width, canvas.height] = by === 180 ? [w, h] : [h, w];
+  const ctx = canvas.getContext('2d')!;
+  ctx.translate(canvas.width / 2, canvas.height / 2);
+  ctx.rotate((by * Math.PI) / 180);
+  ctx.drawImage(image, -w / 2, -h / 2, w, h);
+  image.close();
+  return new Promise((resolve, reject) =>
+    canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error('That page could not be turned to be read.'))), 'image/png')
+  );
 }
 
 export function linesOf(blocks: Page['blocks'], scale: number): ScanLine[] {

@@ -4,6 +4,7 @@ import { MuPdfCore, MuPdfModule, PasswordError } from './mupdf-core';
 import type {
   MarkupKind,
   PageNote,
+  PageTurn,
   PdfMetadata,
   PdfRect,
   RedactionMark,
@@ -27,10 +28,10 @@ type WorkerCommand =
   | { type: 'locateSpans'; spans: TextSpan[] }
   | { type: 'addComment'; pageIndex: number; at: [number, number]; contents: string; colorHex: string }
   | { type: 'changeNote'; note: Pick<PageNote, 'pageIndex' | 'index' | 'type'>; change: { contents?: string; colorHex?: string } | null }
-  | { type: 'findPictures'; fromPage: number; toPage: number }
-  | { type: 'addScanText'; pages: { pageIndex: number; lines: ScanLine[] }[] }
+  | { type: 'surveyPages'; fromPage: number; toPage: number }
+  | { type: 'turnPages'; turns: PageTurn[] }
+  | { type: 'addScanText'; pages: { pageIndex: number; lines: ScanLine[] }[]; turns?: PageTurn[] }
   | { type: 'missingLetters'; pageIndex: number; area: PdfRect; text: string }
-  | { type: 'rotatePage'; pageIndex: number; deltaDegrees: 90 | -90 }
   | { type: 'reorderPages'; newOrder: number[] }
   | { type: 'deletePages'; pageIndices: number[] }
   | { type: 'duplicatePage'; pageIndex: number }
@@ -128,17 +129,20 @@ addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
       case 'changeNote':
         result = core.changeNote(command.note, command.change);
         break;
-      case 'findPictures':
-        result = core.findPictures(command.fromPage, command.toPage);
+      case 'surveyPages':
+        result = {
+          pictures: core.findPictures(command.fromPage, command.toPage),
+          turned: core.findTurned(command.fromPage, command.toPage)
+        };
+        break;
+      case 'turnPages':
+        result = core.turnPages(command.turns);
         break;
       case 'addScanText':
-        result = core.addScanText(command.pages);
+        result = core.addScanText(command.pages, command.turns);
         break;
       case 'missingLetters':
         result = core.missingLetters(command.pageIndex, command.area, command.text);
-        break;
-      case 'rotatePage':
-        result = core.rotatePage(command.pageIndex, command.deltaDegrees);
         break;
       case 'reorderPages':
         result = core.reorderPages(command.newOrder);

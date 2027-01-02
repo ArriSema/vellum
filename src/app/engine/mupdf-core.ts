@@ -12,6 +12,7 @@ import {
   PageLink,
   PagePlace,
   PageTextLine,
+  PageTurn,
   PdfMetadata,
   PdfRect,
   RedactionMark,
@@ -513,11 +514,52 @@ export class MuPdfCore {
     return found;
   }
 
+  /** The pages whose text lies sideways or upside down, such as a wide table on an upright sheet. */
+  findTurned(from: number, to: number): PageTurn[] {
+    const found: PageTurn[] = [];
+    for (let p = from; p < Math.min(to, this.requireDoc().countPages()); p++) {
+      const letters = new Map<number, number>();
+      let all = 0;
+      for (const { text, angle } of this.getPageStructure(p).lines) {
+        // Only scripts that run left to right: others say nothing about which way up the page is.
+        const count = text.match(/[\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}]/gu)?.length ?? 0;
+        if (count < 2) continue;
+        const quarter = ((Math.round(angle / 90) % 4) + 4) % 4;
+        all += count;
+        letters.set(quarter, (letters.get(quarter) ?? 0) + count);
+      }
+      if (all < 40) continue;
+      for (const [quarter, by] of [[1, -90], [2, 180], [3, 90]] as const) {
+        // A page number or heading may stand the other way.
+        if ((letters.get(quarter) ?? 0) >= 0.8 * all) found.push({ pageIndex: p, by });
+      }
+    }
+    return found;
+  }
+
+  turnPages(turns: PageTurn[]): EngineState {
+    return this.edit((doc) => {
+      for (const { pageIndex, by } of turns) {
+        const page = doc.loadPage(pageIndex).getObject();
+        const now = page.getInheritable('Rotate');
+        const turned = (now && !now.isNull() ? now.asNumber() : 0) + by;
+        page.put('Rotate', doc.newInteger(((turned % 360) + 360) % 360));
+      }
+    });
+  }
+
   /**
    * Puts words read from pictures of text into the pages, unseen and each letter over its own picture, so that they can
-   * be searched, copied and redacted like any others.
+   * be searched, copied and redacted like any others. Pages that were read turned are turned first.
    */
-  addScanText(pages: { pageIndex: number; lines: ScanLine[] }[]): EngineState {
+  addScanText(pages: { pageIndex: number; lines: ScanLine[] }[], turns: PageTurn[] = []): EngineState {
+    return this.atomically(() => {
+      if (turns.length > 0) this.turnPages(turns);
+      return this.writeScanText(pages);
+    });
+  }
+
+  private writeScanText(pages: { pageIndex: number; lines: ScanLine[] }[]): EngineState {
     return this.edit((doc) => {
       const font = new this.mupdf.Font('Helvetica');
       const of = new Map<string, number>();
@@ -925,20 +967,6 @@ export class MuPdfCore {
   /**
    * Page management operations
    */
-  rotatePage(pageIndex: number, deltaDegrees: 90 | -90): { summary: DocumentSummary; bytes: Uint8Array } {
-    const doc = this.requireDoc();
-    return this.atomically(() => {
-      const page = doc.loadPage(pageIndex);
-      const pageObj = page.getObject();
-      const rotObj = pageObj.getInheritable('Rotate');
-      const current = rotObj && !rotObj.isNull() ? rotObj.asNumber() : 0;
-      const next = (((current + deltaDegrees) % 360) + 360) % 360;
-      pageObj.put('Rotate', doc.newInteger(next));
-      const bytes = this.commitAndReload(doc);
-      return { summary: this.getSummary(), bytes };
-    });
-  }
-
   reorderPages(newOrder: number[]): { summary: DocumentSummary; bytes: Uint8Array } {
     const doc = this.requireDoc();
     return this.atomically(() => {

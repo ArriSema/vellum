@@ -25,6 +25,12 @@ export interface PageInfo {
   rotation: number;
 }
 
+/** A page whose words do not run across it, and how far to turn it (degrees clockwise) so that they do. */
+export interface PageTurn {
+  pageIndex: number;
+  by: 90 | -90 | 180;
+}
+
 export interface PageTextLine {
   id: string;
   pageIndex: number;
