@@ -2,6 +2,7 @@ export type PdfRect = [number, number, number, number]; // [x0, y0, x1, y1] in M
 
 export type ToolMode =
   | 'select'
+  | 'pan'
   | 'highlight'
   | 'underline'
   | 'strikeout'
@@ -189,6 +190,14 @@ export interface FormField {
   password: boolean;
   maxLength: number;
   options: { value: string; label: string }[];
+}
+
+/** A picture in the file: its number there, the pages that show it, and its size in dots. */
+export interface PictureIn {
+  ref: number;
+  pages: number[];
+  width: number;
+  height: number;
 }
 
 /** The kinds of field that can be put on a page. */

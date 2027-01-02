@@ -28,15 +28,17 @@ export async function pickFiles(): Promise<FileHandle[]> {
 }
 
 /** Files that the device opened this app with, once it is installed. */
-export function onLaunchedWith(open: (handle: FileHandle) => void): void {
+export function onLaunchedWith(open: (handles: FileHandle[]) => void): void {
   access().launchQueue?.setConsumer(({ files }) => {
-    if (files[0]) open(files[0]);
+    if (files.length > 0) open([...files]);
   });
 }
 
-/** The file being dropped, if it can be saved to. This must be asked for before anything else is waited for. */
-export async function droppedHandle(event: DragEvent): Promise<FileHandle | null> {
-  const item = event.dataTransfer?.items?.[0] as (DataTransferItem & { getAsFileSystemHandle?(): Promise<FileSystemHandle | null> }) | undefined;
-  const handle = await item?.getAsFileSystemHandle?.().catch(() => null);
-  return handle?.kind === 'file' ? (handle as FileHandle) : null;
+/** The files being dropped, if they can all be saved to. This must be asked for before anything else is waited for. */
+export async function droppedHandles(event: DragEvent): Promise<FileHandle[] | null> {
+  const items = [...(event.dataTransfer?.items ?? [])].filter((i) => i.kind === 'file') as (DataTransferItem & {
+    getAsFileSystemHandle?(): Promise<FileSystemHandle | null>;
+  })[];
+  const handles = await Promise.all(items.map((item) => item.getAsFileSystemHandle?.().catch(() => null)));
+  return handles.length > 0 && handles.every((h) => h?.kind === 'file') ? (handles as FileHandle[]) : null;
 }

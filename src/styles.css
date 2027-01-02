@@ -195,23 +195,75 @@
     @apply text-[0.6875rem] font-bold uppercase tracking-wider text-ink-faint;
   }
 
-  /* Minimalistic segmented ribbon pill */
-  .vl-ribbon {
-    @apply inline-flex items-center gap-0.5 rounded-full bg-ink/[0.05] p-1;
+  /* The ribbon's buttons, and the names alone once it is folded */
+  .vl-ribbon-bar {
+    box-shadow: var(--vl-shadow-1);
+    scrollbar-width: none;
+  }
+
+  .vl-file-tabs {
+    scrollbar-width: none;
+  }
+
+  .vl-tab {
+    @apply relative flex h-14 min-w-[3.75rem] flex-none flex-col items-center justify-center gap-0.5 whitespace-nowrap rounded-[1.125rem] px-2 text-[0.8125rem] font-medium leading-[1.125rem] text-ink-soft transition-colors hover:bg-ink/[0.05] hover:text-ink disabled:pointer-events-none disabled:opacity-40 xl:min-w-[4.5rem] xl:px-2.5;
+  }
+
+  .vl-tab--folded {
+    @apply h-7 min-w-0 rounded-full px-3 xl:min-w-0 xl:px-3;
+  }
+
+  .vl-tab--open {
+    @apply bg-ink/[0.07] text-ink;
+  }
+
+  .vl-tab--on {
+    @apply bg-accent-soft font-semibold text-accent hover:bg-accent-soft hover:text-accent;
+  }
+
+  .vl-tab--danger {
+    @apply bg-danger-soft font-semibold text-danger hover:bg-danger-soft hover:text-danger;
+  }
+
+  .vl-tab-arrow {
+    @apply -mr-1 opacity-75;
+  }
+
+  .vl-tab--open .vl-tab-arrow {
+    transform: rotate(180deg);
+  }
+
+  .vl-tab-badge {
+    @apply absolute right-3 top-1 min-w-4 rounded-full bg-warn-soft px-1 text-center text-[0.6875rem] font-bold leading-4 text-warn;
+  }
+
+  .vl-tab--folded .vl-tab-badge {
+    @apply static ml-1;
+  }
+
+  .vl-tab--folded {
+    flex-direction: row;
+  }
+
+  .vl-menu {
+    @apply fixed z-50 overflow-y-auto border border-line/70 bg-surface p-2 text-ink max-sm:inset-x-2 max-sm:bottom-2 max-sm:max-h-[75vh] max-sm:rounded-[1.75rem] max-sm:pb-3 sm:min-w-[15.5rem] sm:rounded-[1.25rem];
+    box-shadow: var(--vl-shadow-menu);
+  }
+
+  .vl-menu-item {
+    @apply flex w-full items-center gap-2.5 rounded-xl py-[0.4375rem] pl-2.5 pr-3 text-left text-sm font-medium leading-5 transition-colors hover:bg-ink/[0.05] focus-visible:bg-ink/[0.05] disabled:pointer-events-none disabled:opacity-45 max-sm:min-h-12;
+  }
+
+  .vl-menu-item--on {
+    @apply bg-accent-soft text-accent hover:bg-accent-soft;
+  }
+
+  .vl-menu-item--danger-on {
+    @apply bg-danger-soft text-danger hover:bg-danger-soft;
   }
 
   .vl-ribbon-item {
     @apply inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-sm font-medium text-ink-soft transition-colors hover:text-ink;
-  }
-
-  .vl-ribbon-item--active {
-    @apply bg-surface font-semibold text-accent;
-    box-shadow: var(--vl-shadow-1);
-  }
-
-  .vl-ribbon-item--danger-active {
-    @apply bg-surface font-semibold text-danger;
-    box-shadow: var(--vl-shadow-1);
   }
 
   /*
@@ -243,6 +295,28 @@
     @apply inline-flex min-w-5 items-center justify-center rounded-full px-1.5 text-[0.6875rem] font-bold leading-5 text-white;
     background: rgb(var(--vl-count));
   }
+}
+
+/* A menu hangs from its button. On a phone it rises from the foot of the screen */
+@media (min-width: 640px) {
+  .vl-menu {
+    left: var(--x);
+    top: var(--y);
+    max-height: calc(100vh - var(--y) - 10px);
+  }
+}
+
+@media (max-width: 767px) {
+  .vl-ribbon-bar {
+    -webkit-mask: linear-gradient(90deg, #000 88%, rgb(0 0 0 / 0.2));
+    mask: linear-gradient(90deg, #000 88%, rgb(0 0 0 / 0.2));
+  }
+}
+
+/* The page being moved by hand */
+.vl-panning,
+.vl-panning * {
+  cursor: grabbing !important;
 }
 
 /* Subtle diagonal hatch for staged blackout/erase redaction overlays */

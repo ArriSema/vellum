@@ -36,16 +36,19 @@ export async function sourceOf(file: File, readHeic: (bytes: Uint8Array) => Prom
   return { name: file.name, kind: 'picture', bytes: await readHeic(bytes) };
 }
 
-async function redrawn(picture: Blob): Promise<Uint8Array> {
+/** Draws a picture that the browser can read again, the right way up. Only a PNG can have see-through parts. */
+export async function redrawn(picture: Blob, format: 'jpg' | 'png' = 'jpg'): Promise<Uint8Array> {
   const image = await createImageBitmap(picture);
   const canvas = document.createElement('canvas');
   [canvas.width, canvas.height] = [image.width, image.height];
   const pen = canvas.getContext('2d')!;
-  pen.fillStyle = '#FFFFFF';
-  pen.fillRect(0, 0, canvas.width, canvas.height);
+  if (format === 'jpg') {
+    pen.fillStyle = '#FFFFFF';
+    pen.fillRect(0, 0, canvas.width, canvas.height);
+  }
   pen.drawImage(image, 0, 0);
   image.close();
-  const blob = await new Promise<Blob | null>((done) => canvas.toBlob(done, 'image/jpeg', 0.93));
+  const blob = await new Promise<Blob | null>((done) => canvas.toBlob(done, format === 'jpg' ? 'image/jpeg' : 'image/png', 0.93));
   if (!blob) throw new Error('This picture is too large.');
   return new Uint8Array(await blob.arrayBuffer());
 }

@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, ElementRef, afterRenderEffect, computed, inject, output, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, ElementRef, afterRenderEffect, computed, inject, signal } from '@angular/core';
 import { PdfStudioService } from '../engine/pdf-worker.service';
 import { ContentsListComponent } from '../reader/contents-list.component';
 import { PageImageComponent } from '../reader/page-image.component';
@@ -109,51 +109,12 @@ import { IconComponent } from '../ui/icon/icon.component';
             </div>
           }
         </div>
-
-        <div class="flex flex-col gap-1.5 pt-1">
-          <button
-            type="button"
-            class="vl-round-btn w-full justify-center text-xs"
-            [disabled]="studio.busy()"
-            (click)="studio.insertBlankPage()"
-          >
-            <vl-icon name="add" [size]="16" />
-            <span>Blank page</span>
-          </button>
-          <button
-            type="button"
-            class="vl-round-btn w-full justify-center text-xs"
-            [disabled]="studio.busy()"
-            (click)="mergeRequested.emit()"
-          >
-            <vl-icon name="library_add" [size]="16" />
-            <span>Add files</span>
-          </button>
-        </div>
       }
-      <button
-        type="button"
-        id="btn-details"
-        class="vl-round-btn w-full justify-center text-xs"
-        [class.text-accent]="studio.activeTool() === 'metadata'"
-        [attr.aria-pressed]="studio.activeTool() === 'metadata'"
-        (click)="studio.setTool(studio.activeTool() === 'metadata' ? 'select' : 'metadata'); closeIfSmall()"
-        title="See and scrub the file's hidden data"
-      >
-        <vl-icon name="policy" [size]="16" />
-        <span>Metadata</span>
-        @if (studio.metadataIssueCount() > 0) {
-          <span class="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-warn-soft px-1 text-[0.6875rem] font-bold text-warn">
-            {{ studio.metadataIssueCount() }}
-          </span>
-        }
-      </button>
     </aside>
   `
 })
 export class PageRailComponent {
   protected readonly studio = inject(PdfStudioService);
-  readonly mergeRequested = output<void>();
 
   protected readonly views = [
     { id: 'pages', label: 'Pages' },

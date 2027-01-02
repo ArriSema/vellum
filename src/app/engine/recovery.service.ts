@@ -16,7 +16,7 @@ type Stored = KeptWork & Omit<Draft, 'bytes'>;
 
 /**
  * Keeps a copy of work that has not been saved, in this browser's own storage, in case the window or the device stops.
- * It goes as soon as the work is saved, exported or closed. The copy is of the document as it stands, so with a redaction
+ * Each open file has a copy of its own, which goes as soon as the work is saved, exported or closed. The copy is of the document as it stands, so with a redaction
  * only staged it still has what is to be removed: that is why there is a switch to turn this off.
  */
 @Injectable({ providedIn: 'root' })
@@ -30,7 +30,8 @@ export class RecoveryService {
 
   private readonly id = crypto.randomUUID();
   private db: Promise<IDBDatabase> | null = null;
-  private storedBytes: Uint8Array | null = null;
+  /** What is kept of each open file. */
+  private readonly stored = new Map<string, Draft>();
   private timer = 0;
   private writing: Promise<void> = Promise.resolve();
   private warned = false;
@@ -41,11 +42,11 @@ export class RecoveryService {
     void navigator.locks?.request(LOCK + this.id, () => new Promise(() => undefined));
     void this.look();
     effect(() => {
-      const draft = this.studio.draft();
+      const waiting = [...this.studio.drafts()].some(([id, draft]) => this.stored.get(id) !== draft);
       const on = this.on();
       window.clearTimeout(this.timer);
       // Soon, but not at every key. What is saved or closed goes at once.
-      if (draft && on) this.timer = window.setTimeout(() => void this.flush(), 700);
+      if (waiting && on) this.timer = window.setTimeout(() => void this.flush(), 700);
       else void this.flush();
     });
     document.addEventListener('visibilitychange', () => {
@@ -65,7 +66,7 @@ export class RecoveryService {
       if (!(await this.studio.resume({ ...(work as Stored), bytes: bytes as Uint8Array }))) return;
       // The old copy goes only once this window has one of its own.
       await this.flush();
-      if (this.storedBytes || !this.on()) await this.remove(id);
+      if (this.stored.has(this.studio.activeId() ?? '') || !this.on()) await this.remove(id);
     } catch {
       this.toast.show('That work could not be opened.', 'danger');
       await this.look();
@@ -87,7 +88,10 @@ export class RecoveryService {
       const [all] = await this.run('readonly', (s) => [s.getAll(IDBKeyRange.bound('work:', 'work;'))]);
       const locks = await navigator.locks?.query();
       const open = new Set(locks?.held?.map((l) => l.name));
-      const left = (all as Stored[]).filter((w) => w.id !== this.id && !open.has(LOCK + w.id));
+      const left = (all as Stored[]).filter((w) => {
+        const [window] = w.id.split('.');
+        return window !== this.id && !open.has(LOCK + window);
+      });
       const old = left.filter((w) => Date.now() - w.savedAt > KEEP_FOR);
       for (const { id } of old) await this.remove(id);
       this.left.set(left.filter((w) => !old.includes(w)).sort((a, b) => b.savedAt - a.savedAt));
@@ -100,18 +104,22 @@ export class RecoveryService {
   private flush(): Promise<void> {
     window.clearTimeout(this.timer);
     this.writing = this.writing.then(async () => {
-      const draft = this.on() ? this.studio.draft() : null;
+      const drafts: ReadonlyMap<string, Draft> = this.on() ? this.studio.drafts() : new Map();
       try {
-        if (draft) {
+        for (const [file, draft] of drafts) {
+          const before = this.stored.get(file);
+          if (before === draft) continue;
+          const id = `${this.id}.${file}`;
           const { bytes, ...rest } = draft;
-          const work: Stored = { ...rest, id: this.id, savedAt: Date.now() };
-          const same = bytes === this.storedBytes;
+          const work: Stored = { ...rest, id, savedAt: Date.now() };
           // Together, so that marks are never kept with a version of the document they were not made on.
-          await this.run('readwrite', (s) => [s.put(work, `work:${this.id}`), ...(same ? [] : [s.put(bytes, `bytes:${this.id}`)])]);
-          this.storedBytes = bytes;
-        } else if (this.storedBytes) {
-          await this.remove(this.id);
-          this.storedBytes = null;
+          await this.run('readwrite', (s) => [s.put(work, `work:${id}`), ...(before?.bytes === bytes ? [] : [s.put(bytes, `bytes:${id}`)])]);
+          this.stored.set(file, draft);
+        }
+        for (const file of [...this.stored.keys()]) {
+          if (drafts.has(file)) continue;
+          await this.remove(`${this.id}.${file}`);
+          this.stored.delete(file);
         }
       } catch {
         if (this.warned) return;

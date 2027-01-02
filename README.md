@@ -4,7 +4,9 @@ A PDF reader, editor and redaction tool that runs entirely in the browser, built
 
 ## What it does
 
-- **Read.** Pages scroll in one column, at the window's width, a whole page, or any zoom (Ctrl and the wheel, or a pinch on a trackpad). Text can be selected and copied, links followed, and the document's bookmarks used as a table of contents. Bookmarks can be added, renamed and deleted. Find (Ctrl+F) steps through matches; Search, below, marks them.
+- **Several files at once.** Each PDF opened has its own tab, with its own place, zoom, undo history and unsaved work. Closing one with work in it asks first. The start page can be gone back to with everything left open.
+- **A ribbon that folds.** The tools are along the top, most of them in menus. Folded (the arrow at its end, or Ctrl+F1), only their names are left, which still open the same menus. Vellum remembers which way it was.
+- **Read.** Pages scroll in one column, two side by side, or two side by side after a cover, at the window's width, a whole page, or any zoom (Ctrl and the wheel, or a pinch on a trackpad). Text can be selected and copied, links followed, and the document's bookmarks used as a table of contents. Bookmarks can be added, renamed and deleted. Find (Ctrl+F) steps through matches; Search, below, marks them. Pan moves the page by dragging it. Full screen leaves only the page; Esc leaves it.
 - **Keys.** Page Up and Down, Space, Home, End and the up and down arrows scroll; left and right turn a page; Ctrl with +, - or 0 zooms; F3 goes to the next match; Ctrl+P prints; Ctrl+A selects the page being read.
 - **Fill in forms.** While reading, type in a form's fields, tick its boxes and choose from its lists.
 - **Make forms.** Put text boxes, tick boxes and lists of choices on any page, name them, and move or resize them. Fields a PDF came with can be changed the same way. Anyone can then fill them in, in any PDF program.
@@ -21,8 +23,10 @@ A PDF reader, editor and redaction tool that runs entirely in the browser, built
 - **Recovery.** If the window closes or the device stops before work is saved, Vellum offers it again next time.
 - **Works offline, and installs.** After the first visit it opens with no connection. Installed from the browser, it has its own window, and can be chosen to open PDFs from the computer's files.
 - **Pages.** Drag to reorder, rotate, duplicate, insert blank. Select several to move, download, save as pictures or delete together. A page that is copied, downloaded or joined to another document keeps its comments, links and form fields.
-- **Join files and turn pictures into PDFs.** Open, add or drop several PDFs and pictures at once (JPG, PNG, HEIC, WebP, AVIF, GIF and BMP). They are put together in the order of their names, as one step to undo. A photo is shown the right way up and kept as it was taken, without the place, time and phone it records.
+- **Join files and turn pictures into PDFs.** Convert, Make one PDF puts several PDFs and pictures together (JPG, PNG, HEIC, WebP, AVIF, GIF and BMP), in the order of their names. Pictures opened or dropped together become one PDF too, and either kind can be added to the PDF that is open, as one step to undo. A photo is shown the right way up and kept as it was taken, without the place, time and phone it records.
 - **Crop.** Drag a box round what to keep, for one page or all of the same size. The rest is either hidden, as other PDF programs do it, or taken out of the file. A page that arrives cropped can be shown whole again.
+- **Take the images out.** The images in a PDF, all of them or one page's, in a ZIP. A JPEG comes out just as it was put in; others become PNGs, with what is see-through kept so.
+- **Convert several files.** Any number of PDFs and pictures into PDFs, smaller PDFs, JPGs or PNGs in one go, without opening them. A file that cannot be converted is passed over, and the list says why.
 - **Export another way.** A smaller PDF, at one of two sizes, each worked out and shown before it is downloaded. Or pages as JPG or PNG, for a screen or for print, several of them in a ZIP. Or several PDFs: one for every few pages, for ranges you type, or for each bookmark. Or a copy that is flattened, opens only with a password (AES-256), or both.
 - **Metadata.** See and edit the document's details, and scrub them with XMP, comments, form fields (flattened, so what they show stays), bookmarks, attachments and scripts.
 - **A check after every redaction.** The stripped file is saved and reopened before any box is drawn, and each marked region is read again for text. The finished file's hidden data (details, bookmarks, comments, fields, tags) is then searched for the redacted words. Export stops the first time if either finds something. The panel shows the file's SHA-256.
@@ -49,7 +53,11 @@ A PDF reader, editor and redaction tool that runs entirely in the browser, built
 - **Files split from a PDF have no bookmarks.** A new bookmark goes at the top level, in the order of the pages, and leads to the top of its page.
 - **Joined files bring their pages, not their bookmarks.** Only those of the first PDF are kept, and not when a picture comes before it. A form field whose name is taken is given another.
 - **HEIC photos need a connection the first time** in browsers that cannot read them (all but Safari), for about 2 MB. HEIC, WebP, AVIF, GIF and BMP pictures are turned into JPEGs; an animation gives its first picture.
-- **Undo keeps the earlier versions in memory** until the document is closed. They are never part of the exported file.
+- **Images come out whole.** An image the page shows only part of, or that is covered by something, is taken out with all of it. An image hidden by a redaction that was applied is not: that is gone from the file. Drawings made of lines are not images, and very small images set straight into a page's text are not found.
+- **Only the tab in front is at work.** Another tab is loaded again when it is shown, which takes a moment for a very large file. Vellum shows one at a time, not two beside each other.
+- **Converting several files skips those with a password.** Open them one by one instead.
+- **On an iPhone there is no real full screen**, which Safari does not offer there. Everything but the page still goes.
+- **Undo keeps the earlier versions in memory**, for every open tab, until the document is closed. They are never part of the exported file.
 - **An unlocked PDF is exported unlocked.** Vellum does not put the password back.
 - **Copied text comes line by line**, in the order the file keeps it, which in some files is not the order it is read in.
 - **Printing needs a browser that shows PDFs itself**, which most phone browsers do not. There, export the file and print it from another app.
@@ -61,6 +69,8 @@ Vellum follows Lattice's design language (Lattice's `docs/MODERN-LOOK.md`): the 
 The logo is in `public/brand/` and `src/app/ui/logo.component.ts`. The wordmark is drawn on the grid of the Infer and Lattice wordmarks: letters 100 units high, a 16 unit line, round ends, square corners, 50 units from letter to letter. V and U would be the same letter in that alphabet, so the V keeps the U's stems and folds to a point at 45 degrees. The mark is that V on Lattice's tile, as Infer's is its N and Lattice's is its L.
 
 ## How the reader works
+
+The engine holds one document at a time. `PdfStudioService` keeps everything about the others (their bytes, staged work, history and place) in `Parked`, and loads one again when its tab is chosen. Work that should not get in the reader's way, such as converting several files, has an engine of its own (`src/app/engine/side-engine.ts`). The ribbon's buttons are listed in `src/app/workspace/tools.ts`, and what their menus do in `ribbon-bar.component.ts`.
 
 `src/app/workspace/pdf-canvas.component.ts` lays every page out as empty room and puts in only those near the window (`page-view.component.ts`), so a document's length costs little. Pages and thumbnails are drawn one at a time through `src/app/reader/page-loader.service.ts`, which drops whatever has been scrolled past. The words over each picture are invisible browser text, made in `src/app/reader/text-layer.ts`.
 

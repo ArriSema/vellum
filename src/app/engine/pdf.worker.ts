@@ -52,6 +52,8 @@ type WorkerCommand =
   | { type: 'protectedCopy'; flatten: boolean; password: string }
   | { type: 'combineFiles' | 'addFiles'; files: SourceFile[] }
   | { type: 'renderPicture'; pageIndex: number; dpi: number; format: PictureFormat }
+  | { type: 'listPictures' }
+  | { type: 'takePicture'; ref: number }
   | { type: 'heicToJpeg'; bytes: Uint8Array }
   | { type: 'compress'; bytes: Uint8Array; level: SmallerLevel }
   | { type: 'extractPages'; pageIndices: number[] }
@@ -202,6 +204,12 @@ addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
         break;
       case 'renderPicture':
         result = core.renderPicture(command.pageIndex, command.dpi, command.format);
+        break;
+      case 'listPictures':
+        result = core.listPictures();
+        break;
+      case 'takePicture':
+        result = core.takePicture(command.ref);
         break;
       case 'heicToJpeg':
         result = await heicToJpeg(core.mupdf, command.bytes);

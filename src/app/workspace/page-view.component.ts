@@ -46,6 +46,7 @@ const NOTE_TITLES: Record<string, string> = { Highlight: 'Highlight', Underline:
     '[attr.data-page]': 'page().index',
     '[class.select-none]': '!wordsSelectable()',
     '[class.cursor-crosshair]': "drawing() || studio.activeTool() === 'comment' || studio.activeTool() === 'sign'",
+    '[class.cursor-grab]': "studio.activeTool() === 'pan'",
     '[class.cursor-text]': "studio.activeTool() === 'text'",
     '[style.touch-action]': "drawing() ? 'pinch-zoom' : null",
     '(pointerdown)': 'onStagePointerDown($event)',
@@ -75,7 +76,7 @@ const NOTE_TITLES: Record<string, string> = { Highlight: 'Highlight', Underline:
       ></div>
     }
 
-    @if (studio.activeTool() === 'select') {
+    @if (studio.activeTool() === 'select' || studio.activeTool() === 'pan') {
       @for (link of structure()?.links ?? []; track $index) {
         @if (link.href) {
           <a
@@ -536,7 +537,7 @@ export class PageViewComponent {
     const box = this.studio.cropBox();
     return box?.pageIndex === this.page().index ? { id: 'crop', rect: box.rect } : null;
   });
-  protected readonly wordsSelectable = computed(() => !['text', 'sign', 'crop', 'field'].includes(this.studio.activeTool()));
+  protected readonly wordsSelectable = computed(() => !['text', 'sign', 'crop', 'field', 'pan'].includes(this.studio.activeTool()));
   protected readonly matchesStageable = computed(() => !this.studio.findOpen() && (['blackout', 'erase', 'search'].includes(this.studio.activeTool())));
   protected readonly draft = computed(() => {
     const draft = this.studio.textDraft();
@@ -700,6 +701,8 @@ export class PageViewComponent {
   protected onStagePointerDown(event: PointerEvent): void {
     if (event.button !== 0 || this.studio.busy()) return;
     const tool = this.studio.activeTool();
+    // Of two pages side by side, the one touched is the one meant.
+    if (this.studio.view() !== 'column') this.studio.activePageIndex.set(this.page().index);
     const pt = this.clientToPdfPoint(event);
     if (!pt) return;
 

@@ -19,6 +19,7 @@ import {
   RedactionMode,
   SanitizeOptions,
   PictureFormat,
+  PictureIn,
   ScanLine,
   SearchMatch,
   SignatureItem,
@@ -35,7 +36,9 @@ import type { FieldChange } from './form-build';
 import type { OutlineEdit } from './page-crop';
 import { moveTogether } from './page-order';
 import { Part } from './split';
+import { Packed, download, zipOf } from './zip';
 import { TextReader, startReader } from '../reader/ocr';
+import { PageArrangement, firstOfRow, rowOf } from '../reader/page-layout';
 import { rotateRect } from './rotate-rect';
 
 interface HistorySnapshot {
@@ -54,10 +57,39 @@ export interface Draft extends HistorySnapshot {
   lastModified: number;
 }
 
+/** A file that is open, as its tab shows it. */
+export interface OpenFile {
+  id: string;
+  name: string;
+  unsaved: boolean;
+}
+
+/** All there is to an open file while another is being looked at. The engine holds only the one in front. */
+interface Parked extends HistorySnapshot {
+  id: string;
+  filename: string;
+  kept: Uint8Array | null;
+  handle: FileHandle | null;
+  lastModified: number;
+  redactionSaved: boolean;
+  unlocked: boolean;
+  made: boolean;
+  picturesDismissed: boolean;
+  turnedDismissed: boolean;
+  verification: VerificationReport | null;
+  undo: HistorySnapshot[];
+  redo: HistorySnapshot[];
+  place: PagePlace;
+  zoom: number;
+  fit: 'auto' | 'width' | 'page' | null;
+  unsaved: boolean;
+  draft: Draft | null;
+}
+
 /** Why saving over the file needs a yes first. */
 export type OverwriteReason = 'redacted' | 'unlocked' | 'changed';
 
-export type ExportKind = 'smaller' | 'pictures' | 'split' | 'protect';
+export type ExportKind = 'smaller' | 'pictures' | 'images' | 'split' | 'protect';
 
 type EngineResult = { summary: DocumentSummary; bytes: Uint8Array };
 
@@ -72,6 +104,17 @@ type MarkupTool = 'highlight' | 'underline' | 'strikeout' | 'comment';
 const gist = (d: Omit<TextDraft, 'caret'>) => JSON.stringify([d.text.trimEnd(), d.font, d.fontSize, d.colorHex, !!d.original]);
 
 const MARKUP_KINDS: Partial<Record<ToolMode, MarkupKind>> = { highlight: 'Highlight', underline: 'Underline', strikeout: 'StrikeOut' };
+
+const VIEW_KEY = 'vellum.view';
+
+function readView(): PageArrangement {
+  try {
+    const kept = localStorage.getItem(VIEW_KEY);
+    return kept === 'pairs' || kept === 'book' ? kept : 'column';
+  } catch {
+    return 'column';
+  }
+}
 
 const MAX_HISTORY = 25;
 const SEARCH_PAGES = 16;
@@ -115,6 +158,12 @@ export class PdfStudioService {
   readonly zoom = signal(1.2);
   /** How the zoom follows the window: up to the usual size, the page's width, the whole page, or not at all. */
   readonly fit = signal<'auto' | 'width' | 'page' | null>('auto');
+  /** How the pages are laid out, kept for the next time. */
+  readonly view = signal<PageArrangement>(readView());
+  /** Zooms about the middle of the window, while there is a page to zoom. */
+  zoomer: ((factor: number) => void) | null = null;
+  /** Whether only the page is shown, over the whole screen. */
+  readonly fullScreen = signal(false);
   readonly activeTool = signal<ToolMode>('select');
   readonly sidebarOpen = signal(typeof window === 'undefined' || window.innerWidth >= 768);
 
@@ -181,6 +230,29 @@ export class PdfStudioService {
   readonly handle = signal<FileHandle | null>(null);
   /** Whether it was opened with a password, which a saved copy no longer has. */
   private readonly unlocked = signal(false);
+  /** The files open, in the order of their tabs, and the one in front: none, while the start page is. */
+  private readonly order = signal<string[]>([]);
+  readonly activeId = signal<string | null>(null);
+  private readonly parked = signal<ReadonlyMap<string, Parked>>(new Map());
+  readonly openFileTabs = computed<OpenFile[]>(() =>
+    this.order().map((id) => {
+      const away = this.parked().get(id);
+      return away ? { id, name: away.filename, unsaved: away.unsaved } : { id, name: this.filename() ?? '', unsaved: this.unsaved() };
+    })
+  );
+  readonly anyUnsaved = computed(() => this.openFileTabs().some((f) => f.unsaved));
+  /** What to keep of every open file in case the window closes. */
+  readonly drafts = computed<ReadonlyMap<string, Draft>>(() => {
+    const all = new Map<string, Draft>();
+    for (const id of this.order()) {
+      const draft = id === this.activeId() ? this.draft() : this.parked().get(id)?.draft;
+      if (draft) all.set(id, draft);
+    }
+    return all;
+  });
+  /** What part of the page in front is at the top of the window. */
+  reading: PagePlace = { pageIndex: 0, y: 0 };
+  private unlocking: (() => void) | null = null;
   /** Asked before saving over the file. */
   readonly overwriting = signal<OverwriteReason[] | null>(null);
 
@@ -188,11 +260,11 @@ export class PdfStudioService {
   readonly pictures = signal<number[]>([]);
   /** Whether the offer to read them has been put away, for this document. */
   readonly picturesDismissed = signal(false);
-  readonly reading = signal(false);
+  readonly recognising = signal(false);
   /** Whether what is under way can be stopped between two pages. */
   readonly stoppable = signal(false);
   /** The other ways to export, while they are open, and the pages chosen for them. */
-  readonly exporting = signal<{ kind: ExportKind; pages: number[] } | null>(null);
+  readonly exporting = signal<{ kind: ExportKind; pages: number[]; lock?: boolean } | null>(null);
   /** What kind of field is put on a page next, and the one being set up. */
   readonly fieldKind = signal<NewFieldKind>('text');
   readonly fieldHeld = signal<{ pageIndex: number; index: number } | null>(null);
@@ -205,6 +277,9 @@ export class PdfStudioService {
   /** The pages whose words lie sideways or upside down, and whether the offer to turn them has been put away. */
   readonly turned = signal<PageTurn[]>([]);
   readonly turnedDismissed = signal(false);
+
+  /** The window that converts several files at once. It has nothing to do with the file in front. */
+  readonly batching = signal(false);
 
   // History
   private readonly undoStack = signal<HistorySnapshot[]>([]);
@@ -296,19 +371,57 @@ export class PdfStudioService {
     });
   }
 
-  /** Opens a file that can later be saved to. */
-  async openHandle(handle: FileHandle): Promise<void> {
-    try {
-      await this.openFiles([await handle.getFile()], handle);
-    } catch {
-      this.toast.show('That file could not be opened.', 'danger');
+  /** Opens files that can later be saved to. One that is open already is brought to the front. */
+  async openHandles(handles: FileHandle[]): Promise<void> {
+    const files: [File, FileHandle][] = [];
+    let shown: string | null = null;
+    for (const handle of handles) {
+      try {
+        const open = await this.holding(handle);
+        if (open) shown = open;
+        else files.push([await handle.getFile(), handle]);
+      } catch {
+        this.toast.show(`${handle.name} could not be opened.`, 'danger');
+      }
     }
+    if (files.length > 0) await this.openFiles(files.map(([file]) => file), new Map(files));
+    else if (shown) await this.showFile(shown);
   }
 
-  /** Opens a PDF, or makes one of pictures, or of several files together. */
-  async openFiles(files: File[], handle: FileHandle | null = null): Promise<void> {
+  /** Which open file this is, if it is one. */
+  private async holding(handle: FileHandle): Promise<string | null> {
+    for (const id of this.order()) {
+      const other = id === this.activeId() ? this.handle() : this.parked().get(id)?.handle;
+      if (await other?.isSameEntry(handle)) return id;
+    }
+    return null;
+  }
+
+  /** Opens PDFs, each in a tab of its own, and makes one of any pictures among them. */
+  async openFiles(files: File[], handles: ReadonlyMap<File, FileHandle> = new Map()): Promise<void> {
+    const pictures: File[] = [];
+    for (const file of inOrder(files)) {
+      if (kindOf(new Uint8Array(await file.slice(0, 1024).arrayBuffer())) !== 'pdf') pictures.push(file);
+      else {
+        await this.openFile(file, undefined, handles.get(file) ?? null);
+        // One at a time is asked for its password.
+        if (this.locked()) await new Promise<void>((done) => (this.unlocking = done));
+        await this.changing;
+      }
+    }
+    if (pictures.length > 0) await this.joinFiles(pictures);
+  }
+
+  /** The password has been given, or will not be. */
+  dropLocked(): void {
+    this.locked.set(null);
+    this.unlocking?.();
+    this.unlocking = null;
+  }
+
+  /** Makes one PDF of several files, or of a picture. */
+  async joinFiles(files: File[]): Promise<void> {
     if (files.length === 0) return;
-    if (files.length === 1 && kindOf(new Uint8Array(await files[0].slice(0, 1024).arrayBuffer())) === 'pdf') return this.openFile(files[0], undefined, handle);
     await this.settle();
     await this.attempt(files.length === 1 ? `Opening ${files[0].name}…` : `Putting ${files.length} files together…`, async () => {
       const sources = await this.sourcesOf(files);
@@ -330,11 +443,11 @@ export class PdfStudioService {
       const bytes = new Uint8Array(await file.arrayBuffer());
       try {
         const res = await this.callWorker<EngineResult>({ type: 'loadBytes', bytes, password });
-        this.locked.set(null);
         this.resetSessionState(file.name, res.bytes, res.summary);
         this.handle.set(handle);
         this.lastModified = file.lastModified;
         this.unlocked.set(password !== undefined);
+        this.dropLocked();
       } catch (err) {
         if ((err as { code?: string }).code !== 'password') throw err;
         this.locked.set({ file, handle, wrong: password !== undefined });
@@ -371,8 +484,100 @@ export class PdfStudioService {
     });
   }
 
-  async closeDocument(): Promise<void> {
+  // --- Several files open ---
+
+  /** Brings another open file to the front. */
+  async showFile(id: string): Promise<boolean> {
+    if (id === this.activeId()) return true;
     await this.settle();
+    const next = this.parked().get(id);
+    if (!next) return false;
+    return this.attempt(`Showing ${next.filename}…`, async () => {
+      const { summary } = await this.callWorker<EngineResult>({ type: 'loadBytes', bytes: next.bytes });
+      const tool = this.activeTool();
+      this.resetSessionState(next.filename, next.bytes, summary, id);
+      this.keptBytes.set(next.kept);
+      this.handle.set(next.handle);
+      this.lastModified = next.lastModified;
+      this.redactionSaved = next.redactionSaved;
+      this.unlocked.set(next.unlocked);
+      this.made.set(next.made);
+      this.picturesDismissed.set(next.picturesDismissed);
+      this.turnedDismissed.set(next.turnedDismissed);
+      this.restore(next);
+      this.lastVerification.set(next.verification);
+      this.undoStack.set(next.undo);
+      this.redoStack.set(next.redo);
+      this.fit.set(next.fit);
+      this.zoom.set(next.zoom);
+      this.destination.set({ ...next.place });
+      // What was in hand stays in hand, unless it was a panel about the other file.
+      if (!['pages', 'search', 'metadata'].includes(tool)) this.activeTool.set(tool);
+    });
+  }
+
+  /** Goes to the start page, with every file left open. */
+  async goHome(): Promise<void> {
+    if (!this.hasDocument() || this.busy()) return;
+    await this.settle();
+    if (this.busy()) return;
+    this.park();
+    this.clearDocument();
+  }
+
+  /** Puts the file in front away as it stands. */
+  private park(): void {
+    const id = this.activeId();
+    const snap = this.snapshot();
+    if (!id || !snap) return;
+    const away: Parked = {
+      ...snap,
+      id,
+      filename: this.filename() ?? 'document.pdf',
+      kept: this.keptBytes(),
+      handle: this.handle(),
+      lastModified: this.lastModified,
+      redactionSaved: this.redactionSaved,
+      unlocked: this.unlocked(),
+      made: this.made(),
+      picturesDismissed: this.picturesDismissed(),
+      turnedDismissed: this.turnedDismissed(),
+      verification: this.lastVerification(),
+      undo: this.undoStack(),
+      redo: this.redoStack(),
+      place: this.reading,
+      zoom: this.zoom(),
+      fit: this.fit(),
+      unsaved: this.unsaved(),
+      draft: this.draft()
+    };
+    this.parked.update((all) => new Map(all).set(id, away));
+    this.activeId.set(null);
+  }
+
+  /** Closes a file, and shows the one beside it if it was in front. */
+  async closeFile(id: string): Promise<void> {
+    if (this.busy()) return;
+    if (id === this.activeId()) {
+      await this.settle();
+      if (this.busy() || id !== this.activeId()) return;
+      const order = this.order();
+      const at = order.indexOf(id);
+      const beside = order[at + 1] ?? order[at - 1];
+      if (!beside) this.clearDocument();
+      // If the other cannot be shown, this one stays.
+      else if (!(await this.showFile(beside))) return;
+    }
+    this.parked.update((all) => {
+      const left = new Map(all);
+      left.delete(id);
+      return left;
+    });
+    this.order.update((list) => list.filter((x) => x !== id));
+    if (this.activeId() === id) this.activeId.set(null);
+  }
+
+  private clearDocument(): void {
     this.clearDrafts();
     this.searchRun++;
     this.findOpen.set(false);
@@ -393,6 +598,7 @@ export class PdfStudioService {
     this.undoStack.set([]);
     this.redoStack.set([]);
     this.activePageIndex.set(0);
+    this.activeTool.set('select');
   }
 
   setTool(tool: ToolMode): void {
@@ -422,6 +628,34 @@ export class PdfStudioService {
     if (index < 0 || index >= count) return;
     this.activePageIndex.set(index);
     this.destination.set({ pageIndex: index, y, reveal });
+  }
+
+  /** Goes to the next or previous page, or pair of pages. */
+  stepPage(by: 1 | -1): void {
+    const view = this.view();
+    this.selectPage(Math.min(this.pages().length - 1, firstOfRow(rowOf(this.activePageIndex(), view) + by, view)));
+  }
+
+  /** Whether there is another page, or pair, that way. */
+  canStep(by: 1 | -1): boolean {
+    const view = this.view();
+    const row = rowOf(this.activePageIndex(), view) + by;
+    return row >= 0 && firstOfRow(row, view) < this.pages().length;
+  }
+
+  setView(view: PageArrangement): void {
+    this.view.set(view);
+    try {
+      localStorage.setItem(VIEW_KEY, view);
+    } catch {
+      /* For this window only. */
+    }
+  }
+
+  setFit(fit: 'auto' | 'width' | 'page'): void {
+    this.fit.set(fit);
+    // A whole page is worth seeing from its top.
+    if (fit === 'page') this.selectPage(this.activePageIndex());
   }
 
   /** Zooms to a size of the reader's choosing, which then stays whatever the window does. */
@@ -836,7 +1070,7 @@ export class PdfStudioService {
       const pageIndices = [...pages].sort((a, b) => a - b);
       const bytes = await this.callWorker<Uint8Array>({ type: 'extractPages', pageIndices });
       const base = this.baseName();
-      this.triggerDownload(new Uint8Array(bytes), `${base}-${one ? `page-${pages[0] + 1}` : `${pages.length}-pages`}.pdf`);
+      download(new Uint8Array(bytes), `${base}-${one ? `page-${pages[0] + 1}` : `${pages.length}-pages`}.pdf`);
       this.toast.show(one ? `Downloaded page ${pages[0] + 1}.` : `Downloaded ${pages.length} pages as one PDF.`, 'success');
     });
   }
@@ -1140,6 +1374,9 @@ export class PdfStudioService {
     const handle = this.handle();
     if (!handle) return this.exportPdf();
     if (!this.hasDocument() || this.busy()) return;
+    // The browser may ask something first, and another file could be brought to the front meanwhile.
+    const id = this.activeId();
+    const moved = () => id !== this.activeId();
     try {
       // First, while the browser still sees this as the answer to a click.
       if ((await handle.requestPermission?.({ mode: 'readwrite' })) === 'denied') {
@@ -1148,14 +1385,16 @@ export class PdfStudioService {
       }
       await this.settle();
       const onDisk = await handle.getFile().catch(() => null);
+      if (moved()) return;
       const reasons: OverwriteReason[] = [];
       if (onDisk && this.lastModified && onDisk.lastModified !== this.lastModified) reasons.push('changed');
       if (this.redactions().length > 0 || (this.redacted() && !this.redactionSaved)) reasons.push('redacted');
       if (this.unlocked()) reasons.push('unlocked');
       if (reasons.length > 0 && !(await this.mayOverwrite(reasons))) return;
 
+      if (moved()) return;
       const bytes = await this.finished();
-      if (!bytes) return;
+      if (!bytes || moved()) return;
       await this.attempt('Saving…', async () => {
         // The browser writes to a file beside it, and swaps the two only once all of it is written.
         const file = await handle.createWritable();
@@ -1221,7 +1460,7 @@ export class PdfStudioService {
     if (pages.length === 0) return;
     this.stopping = false;
     await this.change('Getting ready to read…', async () => {
-      this.reading.set(true);
+      this.recognising.set(true);
       this.stoppable.set(true);
       let reader: TextReader | null = null;
       try {
@@ -1256,7 +1495,7 @@ export class PdfStudioService {
           this.toast.show('No words were found in those pictures.', 'info');
         }
       } finally {
-        this.reading.set(false);
+        this.recognising.set(false);
         this.stoppable.set(false);
         void reader?.close();
       }
@@ -1275,7 +1514,7 @@ export class PdfStudioService {
     if (!bytes) return;
     const base = this.baseName();
     const outName = `${base}${this.redacted() ? '-redacted' : this.made() ? '' : '-edited'}.pdf`;
-    this.triggerDownload(bytes, outName);
+    download(bytes, outName);
     this.keptBytes.set(bytes);
     this.toast.show(`Exported ${outName}`, 'success');
   }
@@ -1287,14 +1526,14 @@ export class PdfStudioService {
   readonly size = computed(() => this.currentBytes()?.length ?? 0);
 
   /** Opens the other ways to export, for some pages if any are given. */
-  async exportOtherwise(kind: ExportKind = 'smaller', pages: number[] = []): Promise<void> {
+  async exportOtherwise(kind: ExportKind = 'smaller', pages: number[] = [], lock?: boolean): Promise<void> {
     await this.settle();
-    if (this.hasDocument() && !this.busy()) this.exporting.set({ kind, pages: [...pages].sort((a, b) => a - b) });
+    if (this.hasDocument() && !this.busy()) this.exporting.set({ kind, lock, pages: [...pages].sort((a, b) => a - b) });
   }
 
   downloadSmaller(bytes: Uint8Array): void {
     const name = `${this.baseName()}-smaller.pdf`;
-    this.triggerDownload(bytes, name);
+    download(bytes, name);
     this.toast.show(`Exported ${name}. The document open here is as it was.`, 'success', 5000);
   }
 
@@ -1309,7 +1548,7 @@ export class PdfStudioService {
       const nameOf = (page: number) => `${base}-page-${String(page + 1).padStart(digits, '0')}.${format}`;
       const draw = (pageIndex: number) => this.callWorker<Uint8Array>({ type: 'renderPicture', pageIndex, dpi, format });
       if (pages.length === 1) {
-        this.triggerDownload(await draw(pages[0]), nameOf(pages[0]), format === 'png' ? 'image/png' : 'image/jpeg');
+        download(await draw(pages[0]), nameOf(pages[0]), format === 'png' ? 'image/png' : 'image/jpeg');
         this.toast.show(`Exported ${nameOf(pages[0])}`, 'success');
         return;
       }
@@ -1319,6 +1558,38 @@ export class PdfStudioService {
         return { name: nameOf(pages[i]), bytes: await draw(pages[i]) };
       });
       if (done) this.toast.show(`Exported ${pages.length} pictures in ${name}`, 'success');
+    });
+  }
+
+  listPictures(): Promise<PictureIn[]> {
+    return this.callWorker<PictureIn[]>({ type: 'listPictures' });
+  }
+
+  /** Downloads the pictures that are in the file, each as good as it is there. */
+  async exportImages(pictures: PictureIn[]): Promise<void> {
+    await this.settle();
+    if (this.pendingCount() > 0 || pictures.length === 0) return;
+    this.stopping = false;
+    await this.attempt('Taking out the images…', async () => {
+      const base = this.baseName();
+      const take = async (i: number): Promise<Packed> => {
+        const { ref, pages } = pictures[i];
+        const { bytes, format } = await this.callWorker<{ bytes: Uint8Array; format: PictureFormat }>({ type: 'takePicture', ref });
+        const nth = pictures.slice(0, i + 1).filter((x) => x.pages[0] === pages[0]).length;
+        return { name: `${base}-page-${pages[0] + 1}-image-${nth}.${format}`, bytes };
+      };
+      if (pictures.length === 1) {
+        const { name, bytes } = await take(0);
+        download(bytes, name, name.endsWith('png') ? 'image/png' : 'image/jpeg');
+        this.toast.show(`Exported ${name}`, 'success');
+        return;
+      }
+      const name = `${base}-images.zip`;
+      const done = await this.zipped(name, pictures.length, (i) => {
+        this.busyLabel.set(`Taking out image ${i + 1} of ${pictures.length}`);
+        return take(i);
+      });
+      if (done) this.toast.show(`Exported ${pictures.length} images in ${name}`, 'success');
     });
   }
 
@@ -1350,35 +1621,30 @@ export class PdfStudioService {
     await this.attempt('Making the copy…', async () => {
       const bytes = await this.callWorker<Uint8Array>({ type: 'protectedCopy', flatten, password });
       const name = `${this.baseName()}-${password ? 'protected' : 'flattened'}.pdf`;
-      this.triggerDownload(bytes, name);
+      download(bytes, name);
       this.toast.show(`Exported ${name}. The document open here is as it was.`, 'success', 5000);
     });
   }
 
   /** Makes files one by one and downloads them as a ZIP, unless stopped on the way. */
-  private async zipped(name: string, count: number, make: (i: number) => Promise<{ name: string; bytes: Uint8Array }>): Promise<boolean> {
+  private async zipped(name: string, count: number, make: (i: number) => Promise<Packed>): Promise<boolean> {
     this.stoppable.set(true);
+    let stopped = false;
+    const halted = () => this.stopping;
     try {
-      const { Zip, ZipPassThrough } = await import('fflate');
-      const parts: Blob[] = [];
-      const zip = new Zip((err, chunk) => {
-        if (err) throw err;
-        // Handed to the browser as it comes, which can keep it on disk.
-        parts.push(new Blob([new Uint8Array(chunk)]));
-      });
-      for (let i = 0; i < count; i++) {
-        if (this.stopping) {
-          this.toast.show('Stopped. Nothing was exported.', 'info');
-          return false;
+      const files = async function* (): AsyncGenerator<Packed> {
+        for (let i = 0; i < count; i++) {
+          stopped = halted();
+          if (stopped) return;
+          yield await make(i);
         }
-        const file = await make(i);
-        // Pictures and PDFs are squeezed already.
-        const entry = new ZipPassThrough(file.name);
-        zip.add(entry);
-        entry.push(file.bytes, true);
+      };
+      const zip = await zipOf(files());
+      if (stopped) {
+        this.toast.show('Stopped. Nothing was exported.', 'info');
+        return false;
       }
-      zip.end();
-      this.triggerDownload(new Blob(parts), name, 'application/zip');
+      download(zip, name, 'application/zip');
       return true;
     } finally {
       this.stoppable.set(false);
@@ -1566,8 +1832,21 @@ export class PdfStudioService {
     }
   }
 
-  private resetSessionState(filename: string, bytes: Uint8Array, summary: DocumentSummary): void {
+  /** Brings a file to the front: a new one, unless it is given the id of one that was put away. */
+  private resetSessionState(filename: string, bytes: Uint8Array, summary: DocumentSummary, id: string = crypto.randomUUID()): void {
+    this.park();
+    this.parked.update((all) => {
+      const left = new Map(all);
+      left.delete(id);
+      return left;
+    });
+    this.order.update((list) => (list.includes(id) ? list : [...list, id]));
+    this.activeId.set(id);
+    this.reading = { pageIndex: 0, y: 0 };
     this.searchRun++;
+    this.picturesRun++;
+    this.pictures.set([]);
+    this.turned.set([]);
     this.findOpen.set(false);
     this.searchBusy.set(false);
     this.activeTool.set('select');
@@ -1596,17 +1875,5 @@ export class PdfStudioService {
     this.lastVerification.set(null);
     this.undoStack.set([]);
     this.redoStack.set([]);
-  }
-
-  private triggerDownload(content: Uint8Array | Blob, filename: string, type = 'application/pdf'): void {
-    const blob = new Blob([content instanceof Blob ? content : new Uint8Array(content)], { type });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
   }
 }

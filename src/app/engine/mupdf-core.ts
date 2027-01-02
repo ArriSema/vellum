@@ -15,6 +15,7 @@ import {
   PageTextLine,
   PageTurn,
   PictureFormat,
+  PictureIn,
   PdfMetadata,
   PdfRect,
   RedactionMark,
@@ -36,6 +37,7 @@ import { FieldChange, addField, changeField, deleteField } from './form-build';
 import { copyPages, leaveForm } from './page-copy';
 import { OutlineEdit, editOutline, isCropped, lettersOutside, settleEdge, showWhole, stripOutside } from './page-crop';
 import { entry, listOf, setAnnots } from './pdf-objects';
+import { pictureOut, picturesIn } from './pictures-in';
 import { isJpeg, plainJpeg, uprightMatrix } from './jpeg';
 
 export type MuPdfModule = typeof MuPdfNamespace;
@@ -1213,6 +1215,14 @@ export class MuPdfCore {
     const picture = new Uint8Array(format === 'png' ? pixmap.asPNG() : pixmap.asJPEG(90));
     pixmap.destroy();
     return picture;
+  }
+
+  listPictures(): PictureIn[] {
+    return picturesIn(this.requireDoc());
+  }
+
+  takePicture(ref: number): { bytes: Uint8Array; format: PictureFormat } {
+    return pictureOut(this.mupdf, this.requireDoc(), ref);
   }
 
   /** The pages as a PDF of their own, with what is on them, and nothing from the rest of the document. */

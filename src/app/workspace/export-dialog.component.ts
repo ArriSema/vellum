@@ -1,8 +1,8 @@
 import { ChangeDetectionStrategy, Component, ElementRef, computed, effect, inject, signal, untracked, viewChild } from '@angular/core';
-import { PictureFormat, SmallerLevel } from '../engine/pdf-models';
-import { ExportKind, PdfStudioService } from '../engine/pdf-worker.service';
+import { PictureFormat, PictureIn, SmallerLevel } from '../engine/pdf-models';
+import { PdfStudioService } from '../engine/pdf-worker.service';
 import { atBookmarks, byRanges, everyFew } from '../engine/split';
-import { Shrinker, startShrinker } from '../engine/smaller';
+import { SideEngine, startSideEngine } from '../engine/side-engine';
 import { IconComponent } from '../ui/icon/icon.component';
 
 interface Copy {
@@ -19,20 +19,7 @@ interface Copy {
   template: `
     <dialog #dialog class="vl-dialog" style="width: min(32rem, calc(100vw - 2rem))" aria-labelledby="export-title" (close)="closed()">
       <div class="px-6 py-5">
-        <h2 id="export-title" class="text-base font-bold">Export another way</h2>
-        <div class="mt-3 flex gap-1 rounded-full bg-canvas p-1" role="group" aria-label="What to export">
-          @for (kind of kinds; track kind.id) {
-            <button
-              type="button"
-              class="flex-1 rounded-full px-2 py-1.5 text-sm font-semibold transition-colors"
-              [class]="studio.exporting()?.kind === kind.id ? 'bg-surface text-ink shadow-sm' : 'text-ink-soft hover:text-ink'"
-              [attr.aria-pressed]="studio.exporting()?.kind === kind.id"
-              (click)="show(kind.id)"
-            >
-              {{ kind.label }}
-            </button>
-          }
-        </div>
+        <h2 id="export-title" class="text-base font-bold">{{ title() }}</h2>
 
         @if (studio.pendingCount() > 0) {
           <p class="mt-4 text-sm text-ink-soft">
@@ -79,6 +66,27 @@ interface Copy {
               </li>
             }
           </ul>
+        } @else if (studio.exporting()?.kind === 'images') {
+          <p id="images-say" class="mt-4 text-sm text-ink-soft" role="status">
+            @if (!images()) {
+              Looking for images…
+            } @else if (chosenImages().length === 0) {
+              {{ images()!.length === 0 ? 'There are no images in this PDF. What looks like one may be drawn with lines, which only pictures of the pages can show.' : 'There are no images on this page.' }}
+            } @else {
+              {{ chosenImages().length === 1 ? '1 image, ' + chosenImages()[0].width + ' by ' + chosenImages()[0].height + ' dots.' : chosenImages().length + ' images, each once however often it is shown.' }}
+              They come whole, even where the page shows only part of one.
+            }
+          </p>
+          @if (images()?.length && studio.pages().length > 1) {
+            <div class="mt-3 flex flex-wrap gap-x-5 gap-y-2" role="radiogroup" aria-label="Pages">
+              @for (choice of imageChoices(); track choice.id) {
+                <label class="flex cursor-pointer items-center gap-2 text-sm text-ink-soft">
+                  <input type="radio" name="image-pages" class="h-4 w-4 accent-accent" [checked]="imagesOf() === choice.id" (change)="imagesOf.set(choice.id)" />
+                  {{ choice.label }}
+                </label>
+              }
+            </div>
+          }
         } @else if (studio.exporting()?.kind === 'split') {
           <fieldset class="mt-4">
             <legend class="text-sm text-ink-soft">Makes several PDFs of this one, together in a ZIP file.</legend>
@@ -217,6 +225,11 @@ interface Copy {
             <vl-icon name="download" [size]="16" />
             Download {{ pages().length === 1 ? '1 picture' : pages().length + ' pictures' }}
           </button>
+        } @else if (studio.exporting()?.kind === 'images' && studio.pendingCount() === 0) {
+          <button type="button" id="btn-download-images" class="vl-btn-primary" [disabled]="studio.busy() || chosenImages().length === 0" (click)="takeImages()">
+            <vl-icon name="download" [size]="16" />
+            Download
+          </button>
         } @else if (studio.exporting()?.kind === 'split' && studio.pendingCount() === 0) {
           <button type="button" id="btn-download-parts" class="vl-btn-primary" [disabled]="studio.busy() || parts().length === 0" (click)="split()">
             <vl-icon name="download" [size]="16" />
@@ -236,12 +249,20 @@ export class ExportDialogComponent {
   protected readonly studio = inject(PdfStudioService);
   private readonly dialog = viewChild.required<ElementRef<HTMLDialogElement>>('dialog');
 
-  protected readonly kinds = [
-    { id: 'smaller', label: 'Smaller' },
-    { id: 'pictures', label: 'Pictures' },
-    { id: 'split', label: 'Split' },
-    { id: 'protect', label: 'Protect' }
-  ] as const;
+  protected readonly title = computed(() => {
+    switch (this.studio.exporting()?.kind) {
+      case 'smaller':
+        return 'A smaller PDF';
+      case 'images':
+        return 'Take out the images';
+      case 'split':
+        return 'Split into files';
+      case 'protect':
+        return 'A flattened or locked copy';
+      default:
+        return 'Pages as pictures';
+    }
+  });
   protected readonly levels = [
     { id: 'good', label: 'Good for printing', about: 'Pictures at about 170 dots to the inch' },
     { id: 'least', label: 'As small as it goes', about: 'Pictures at about 100 dots to the inch, for reading on a screen' }
@@ -258,7 +279,7 @@ export class ExportDialogComponent {
   protected readonly copies = signal<Partial<Record<SmallerLevel, Copy>>>({});
   protected readonly working = signal<SmallerLevel | null>(null);
   protected readonly percent = signal(0);
-  private shrinker: Shrinker | null = null;
+  private shrinker: SideEngine | null = null;
   protected readonly now = computed(() => this.studio.size());
 
   protected readonly format = signal<PictureFormat>('jpg');
@@ -275,6 +296,18 @@ export class ExportDialogComponent {
   protected readonly pages = computed<number[]>(() => {
     if (this.which() === 'chosen') return this.studio.exporting()?.pages ?? [];
     return this.which() === 'this' ? [this.studio.activePageIndex()] : this.studio.pages().map((p) => p.index);
+  });
+
+  /** The images in the document, once they have been looked for. */
+  protected readonly images = signal<PictureIn[] | null>(null);
+  protected readonly imagesOf = signal<'all' | 'this'>('all');
+  protected readonly imageChoices = computed(() => [
+    { id: 'all' as const, label: 'The whole document' },
+    { id: 'this' as const, label: `Page ${this.studio.activePageIndex() + 1}` }
+  ]);
+  protected readonly chosenImages = computed(() => {
+    const images = this.images() ?? [];
+    return this.imagesOf() === 'all' ? images : images.filter((i) => i.pages.includes(this.studio.activePageIndex()));
   });
 
   protected readonly splitBy = signal<'every' | 'ranges' | 'bookmarks'>('every');
@@ -310,27 +343,40 @@ export class ExportDialogComponent {
         if (wanted && !dialog.open) {
           if (this.chapters().length === 0 && this.splitBy() === 'bookmarks') this.splitBy.set('every');
           this.which.set(wanted.pages.length > 0 ? 'chosen' : 'all');
+          if (wanted.lock !== undefined) {
+            this.lock.set(wanted.lock);
+            this.flatten.set(!wanted.lock);
+          }
           dialog.showModal();
         } else if (!wanted && dialog.open) dialog.close();
         if (wanted?.kind === 'smaller' && ready) void this.measure();
+        if (wanted?.kind === 'images' && ready) void this.lookForImages();
       });
     });
   }
 
-  protected show(kind: ExportKind): void {
-    this.studio.exporting.update((e) => e && { ...e, kind });
+  private async lookForImages(): Promise<void> {
+    this.images.set(null);
+    this.imagesOf.set('all');
+    this.images.set(await this.studio.listPictures().catch(() => []));
+  }
+
+  protected takeImages(): void {
+    const images = this.chosenImages();
+    this.dialog().nativeElement.close();
+    void this.studio.exportImages(images);
   }
 
   /** Makes both copies, as the only way to know how large they come out. */
   private async measure(): Promise<void> {
     const bytes = this.studio.current();
     if (!bytes || this.shrinker) return;
-    const shrinker = (this.shrinker = startShrinker());
+    const shrinker = (this.shrinker = startSideEngine());
     for (const { id } of this.levels) {
       this.working.set(id);
       this.percent.set(0);
       const copy: Copy = await shrinker
-        .run(bytes, id, (part) => this.percent.set(Math.round(part * 100)))
+        .ask<Uint8Array>({ type: 'compress', bytes, level: id }, (part) => this.percent.set(Math.round(part * 100)))
         .then((made) => ({ bytes: made }))
         .catch((err: Error) => ({ bytes: null, failed: err.message }));
       // Closed meanwhile, or opened again on something else.

@@ -1,7 +1,7 @@
 import { ChangeDetectionStrategy, Component, ElementRef, HostListener, computed, effect, inject, signal, viewChild } from '@angular/core';
-import { FileHandle, canPickFiles, droppedHandle, onLaunchedWith, pickFiles } from './engine/file-access';
-import { PdfStudioService } from './engine/pdf-worker.service';
-import { ACCEPTED } from './engine/source-files';
+import { canPickFiles, droppedHandles, onLaunchedWith, pickFiles } from './engine/file-access';
+import { OpenFile, PdfStudioService } from './engine/pdf-worker.service';
+import { ACCEPTED, inOrder } from './engine/source-files';
 import { RecoveryService } from './engine/recovery.service';
 import { AppInstallService } from './ui/app-install.service';
 import { IconComponent } from './ui/icon/icon.component';
@@ -10,6 +10,7 @@ import { ThemeService } from './ui/theme.service';
 import { ToastHostComponent } from './ui/toast-host.component';
 import { NotesPanelComponent } from './editor/notes-panel.component';
 import { SignatureDialogComponent } from './editor/signature-dialog.component';
+import { BatchDialogComponent } from './workspace/batch-dialog.component';
 import { ExportDialogComponent } from './workspace/export-dialog.component';
 import { MetadataPanelComponent } from './workspace/metadata-panel.component';
 import { PageOrganizerComponent } from './workspace/page-organizer.component';
@@ -18,6 +19,7 @@ import { PdfCanvasComponent } from './workspace/pdf-canvas.component';
 import { QueuePanelComponent } from './workspace/queue-panel.component';
 import { RibbonBarComponent } from './workspace/ribbon-bar.component';
 import { SearchPanelComponent } from './workspace/search-panel.component';
+import { TitleBarComponent } from './workspace/title-bar.component';
 
 @Component({
   selector: 'vl-root',
@@ -25,6 +27,7 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
   imports: [
     IconComponent,
     LogoComponent,
+    TitleBarComponent,
     RibbonBarComponent,
     PageRailComponent,
     PageOrganizerComponent,
@@ -35,6 +38,7 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
     QueuePanelComponent,
     SignatureDialogComponent,
     ExportDialogComponent,
+    BatchDialogComponent,
     ToastHostComponent
   ],
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -63,14 +67,17 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
         (change)="onMergeFileSelected($event)"
       />
 
-      <!-- Top Header & Minimalistic Ribbon -->
-      <vl-ribbon-bar
-        (openFileRequested)="triggerOpenFile()"
-        (openHome)="onHomeClick()"
-      />
+      <input #makeFileInput type="file" multiple [accept]="accepted" class="hidden" (change)="onMakeFileSelected($event)" />
+
+      @if (!studio.fullScreen()) {
+        <vl-title-bar (openFileRequested)="triggerOpenFile()" (openHome)="studio.goHome()" (closeRequested)="closeFile($event)" />
+        @if (studio.hasDocument()) {
+          <vl-ribbon-bar (addFilesRequested)="triggerMergeFile()" (makePdfRequested)="triggerMakeFile()" />
+        }
+      }
 
       <!-- Main Frame: Sidebar on warm canvas + Floating Rounded White Panel -->
-      <main class="flex min-h-0 flex-1 overflow-hidden px-2.5 pb-2.5 pt-1">
+      <main class="flex min-h-0 flex-1 overflow-hidden" [class]="studio.fullScreen() ? '' : 'px-2.5 pb-2.5'">
         @if (!studio.hasDocument()) {
           <!-- Welcome / Dropzone inside the floating panel -->
           <section class="vl-panel flex flex-1 flex-col items-center overflow-y-auto p-6 sm:p-10">
@@ -111,8 +118,19 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
               </div>
 
               <p class="mt-3 text-xs text-ink-faint">
-                Pictures too, and several files at once: they are put together as one PDF. You can also drop them anywhere here.
+                Each PDF has its own tab, and several pictures make one PDF. You can also drop files anywhere here.
               </p>
+
+              <div class="mt-3 flex flex-wrap items-center justify-center gap-2">
+                <button type="button" id="btn-make-pdf" class="vl-btn text-xs" [disabled]="studio.busy()" (click)="triggerMakeFile()">
+                  <vl-icon name="picture_as_pdf" [size]="16" />
+                  Make one PDF of several files
+                </button>
+                <button type="button" id="btn-batch" class="vl-btn text-xs" (click)="studio.batching.set(true)">
+                  <vl-icon name="dynamic_feed" [size]="16" />
+                  Convert several files
+                </button>
+              </div>
 
               @if (recovery.left().length > 0) {
                 <section class="mt-7 w-full rounded-2xl border border-accent/40 bg-accent-soft/40 p-4 text-left" aria-labelledby="left-title">
@@ -218,12 +236,12 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
           </section>
         } @else {
           <!-- Collapsible Left Page Rail on the warm canvas -->
-          @if (studio.sidebarOpen() && studio.activeTool() !== 'pages') {
-            <vl-page-rail (mergeRequested)="triggerMergeFile()" />
+          @if (studio.sidebarOpen() && studio.activeTool() !== 'pages' && !studio.fullScreen()) {
+            <vl-page-rail />
           }
 
           <!-- Main Floating Rounded White Panel -->
-          <div class="vl-panel flex min-w-0 flex-1 flex-col overflow-hidden md:flex-row">
+          <div class="vl-panel flex min-w-0 flex-1 flex-col overflow-hidden md:flex-row" [style.border-radius]="studio.fullScreen() ? '0' : null">
             <!-- Center Stage: either Page Organizer or Interactive PDF Canvas -->
             <div class="relative min-h-0 min-w-0 flex-1 overflow-hidden">
               @if (studio.activeTool() === 'pages') {
@@ -234,7 +252,7 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
             </div>
 
             <!-- Contextual inspector: at the right, or below the page on a phone (not while only reading) -->
-            @if (inspecting()) {
+            @if (inspecting() && !studio.fullScreen()) {
               <aside
                 class="flex h-2/5 w-full flex-none flex-col border-t border-line/70 bg-surface md:h-auto md:w-80 md:border-l md:border-t-0"
                 aria-label="Tool inspector"
@@ -274,7 +292,7 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
       <!-- Subtle floating busy indicator -->
       @if (studio.busy()) {
         <div
-          class="fixed right-5 top-16 z-40 flex items-center gap-2 rounded-full border border-line bg-surface px-4 py-2 text-xs font-medium text-ink shadow-lg"
+          class="fixed bottom-16 left-1/2 z-40 -translate-x-1/2 whitespace-nowrap flex items-center gap-2 rounded-full border border-line bg-surface px-4 py-2 text-xs font-medium text-ink shadow-lg"
           role="status"
         >
           <span class="h-2.5 w-2.5 rounded-full bg-accent"></span>
@@ -289,7 +307,7 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
       <dialog #leaveDialog class="vl-dialog" aria-labelledby="leave-title" (close)="answerLeave()">
         <div class="px-6 py-5">
           <h2 id="leave-title" class="text-base font-bold">Close without saving?</h2>
-          <p class="mt-1 text-sm text-ink-soft">Your changes to {{ studio.filename() }} have not been saved or exported, and will be lost.</p>
+          <p class="mt-1 text-sm text-ink-soft">Your changes to {{ leaving()?.name }} have not been saved or exported, and will be lost.</p>
         </div>
         <footer class="flex flex-wrap justify-end gap-2 border-t border-line px-6 py-4">
           <button type="button" class="vl-btn-secondary" (click)="leaveDialog.close()">Keep working</button>
@@ -325,9 +343,10 @@ import { SearchPanelComponent } from './workspace/search-panel.component';
 
       <vl-signature-dialog />
       <vl-export-dialog />
+      <vl-batch-dialog />
 
       <!-- A PDF that needs a password -->
-      <dialog #passwordDialog class="vl-dialog" aria-labelledby="password-title" (close)="studio.locked.set(null); passwordBox.value = ''">
+      <dialog #passwordDialog class="vl-dialog" aria-labelledby="password-title" (close)="studio.dropLocked(); passwordBox.value = ''">
         <form (submit)="unlock($event, passwordBox)">
           <div class="px-6 py-5">
             <h2 id="password-title" class="text-base font-bold">This PDF needs a password</h2>
@@ -372,7 +391,9 @@ export class AppComponent {
   private readonly openFileInput = viewChild<ElementRef<HTMLInputElement>>('openFileInput');
   private readonly mergeFileInput = viewChild<ElementRef<HTMLInputElement>>('mergeFileInput');
   private readonly leaveDialog = viewChild.required<ElementRef<HTMLDialogElement>>('leaveDialog');
-  private afterLeaving: (() => void) | null = null;
+  private readonly makeFileInput = viewChild<ElementRef<HTMLInputElement>>('makeFileInput');
+  /** The file whose tab is being closed with work in it. */
+  protected readonly leaving = signal<OpenFile | null>(null);
   protected readonly draggingFile = signal(false);
 
   private readonly passwordDialog = viewChild.required<ElementRef<HTMLDialogElement>>('passwordDialog');
@@ -393,7 +414,17 @@ export class AppComponent {
   private readonly overwriteDialog = viewChild.required<ElementRef<HTMLDialogElement>>('overwriteDialog');
 
   constructor() {
-    onLaunchedWith((handle) => this.leaveThen(() => void this.studio.openHandle(handle)));
+    onLaunchedWith((handles) => void this.studio.openHandles(handles));
+    effect(() => {
+      const wanted = this.studio.fullScreen();
+      const root = document.documentElement;
+      // Where the browser has no full screen, as on an iPhone, everything but the page still goes.
+      if (wanted && !document.fullscreenElement) void root.requestFullscreen?.().catch(() => undefined);
+      else if (!wanted && document.fullscreenElement) void document.exitFullscreen();
+    });
+    effect(() => {
+      if (!this.studio.hasDocument()) this.studio.fullScreen.set(false);
+    });
     effect(() => {
       const dialog = this.overwriteDialog().nativeElement;
       if (this.studio.overwriting() && !dialog.open) {
@@ -429,48 +460,55 @@ export class AppComponent {
       return;
     }
     const handles = await pickFiles().catch(() => []);
-    if (handles.length === 1) this.leaveThen(() => void this.studio.openHandle(handles[0]));
-    else if (handles.length > 1) this.openAll(await Promise.all(handles.map((h) => h.getFile())));
+    await this.studio.openHandles(handles);
   }
 
   protected triggerMergeFile(): void {
     this.mergeFileInput()?.nativeElement.click();
   }
 
-  protected onHomeClick(): void {
-    if (this.studio.hasDocument() && !this.studio.busy()) {
-      this.leaveThen(() => this.studio.closeDocument());
-    }
+  protected triggerMakeFile(): void {
+    this.makeFileInput()?.nativeElement.click();
   }
 
-  /** Does something that closes the document, asking first if work in it would be lost. */
-  private leaveThen(next: () => void): void {
-    if (!this.studio.unsaved()) {
-      next();
-      return;
-    }
-    this.afterLeaving = next;
+  /** Closes a file, asking first if work in it would be lost. */
+  protected closeFile(id: string): void {
+    const file = this.studio.openFileTabs().find((f) => f.id === id);
+    if (!file || this.studio.busy()) return;
+    if (!file.unsaved) return void this.studio.closeFile(id);
+    this.leaving.set(file);
     const dialog = this.leaveDialog().nativeElement;
     dialog.returnValue = '';
     dialog.showModal();
   }
 
   protected answerLeave(): void {
-    const next = this.afterLeaving;
-    this.afterLeaving = null;
-    if (this.leaveDialog().nativeElement.returnValue === 'discard') next?.();
+    const file = this.leaving();
+    if (file && this.leaveDialog().nativeElement.returnValue === 'discard') void this.studio.closeFile(file.id);
+  }
+
+  @HostListener('document:fullscreenchange')
+  protected onFullScreenChange(): void {
+    if (!document.fullscreenElement) this.studio.fullScreen.set(false);
   }
 
   @HostListener('window:beforeunload', ['$event'])
   protected onBeforeUnload(event: BeforeUnloadEvent): void {
-    if (this.studio.unsaved()) event.preventDefault();
+    if (this.studio.anyUnsaved()) event.preventDefault();
   }
 
   protected onOpenFileSelected(event: Event): void {
     const input = event.target as HTMLInputElement;
     const files = [...(input.files ?? [])];
     input.value = '';
-    this.openAll(files);
+    void this.studio.openFiles(files);
+  }
+
+  protected onMakeFileSelected(event: Event): void {
+    const input = event.target as HTMLInputElement;
+    const files = [...(input.files ?? [])];
+    input.value = '';
+    void this.studio.joinFiles(inOrder(files));
   }
 
   protected onMergeFileSelected(event: Event): void {
@@ -478,10 +516,6 @@ export class AppComponent {
     const files = [...(input.files ?? [])];
     input.value = '';
     void this.studio.addFiles(files);
-  }
-
-  private openAll(files: File[], handle: FileHandle | null = null): void {
-    if (files.length > 0) this.leaveThen(() => void this.studio.openFiles(files, handle));
   }
 
   protected onDragOver(event: DragEvent): void {
@@ -501,9 +535,11 @@ export class AppComponent {
     event.preventDefault();
     this.draggingFile.set(false);
     const files = [...(event.dataTransfer?.files ?? [])];
-    const handle = await droppedHandle(event);
+    // Asked for before anything else is waited for, while the drop still holds them.
+    const handles = await droppedHandles(event);
     if (this.studio.hasDocument() && this.studio.activeTool() === 'pages') void this.studio.addFiles(files);
-    else this.openAll(files, files.length === 1 ? handle : null);
+    else if (handles) void this.studio.openHandles(handles);
+    else void this.studio.openFiles(files);
   }
 
   @HostListener('window:keydown', ['$event'])
@@ -547,6 +583,11 @@ export class AppComponent {
 
     if (event.key === 'Escape' && this.studio.findOpen()) {
       this.studio.closeFind();
+      return;
+    }
+
+    if (event.key === 'Escape' && this.studio.fullScreen()) {
+      this.studio.fullScreen.set(false);
       return;
     }
 

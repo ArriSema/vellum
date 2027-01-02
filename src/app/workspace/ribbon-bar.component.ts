@@ -1,556 +1,482 @@
-import { ChangeDetectionStrategy, Component, computed, inject, output, signal } from '@angular/core';
-import { FormsModule } from '@angular/forms';
-import { BLACKOUT_COLORS, EXEMPTION_PRESETS, LINE_COLORS, MARKUP_COLORS, PdfFontFamily, ToolMode } from '../engine/pdf-models';
+import { ChangeDetectionStrategy, Component, ElementRef, afterRenderEffect, computed, inject, output, signal, viewChild } from '@angular/core';
+import { NewFieldKind, ToolMode } from '../engine/pdf-models';
 import { PdfStudioService } from '../engine/pdf-worker.service';
-import { SwatchesComponent } from '../ui/swatches.component';
+import { PageArrangement } from '../reader/page-layout';
 import { IconComponent, IconName } from '../ui/icon/icon.component';
-import { LogoComponent } from '../ui/logo.component';
 import { ThemeService } from '../ui/theme.service';
+import { GROUPS, GroupId, ToolGroup } from './tools';
+import { ToolSettingsComponent } from './tool-settings.component';
 
-interface Tool {
-  id: ToolMode;
+interface Choice {
+  id: string;
   label: string;
-  icon: IconName;
-  hint: string;
+  run: () => void;
+  icon?: IconName;
+  about?: string;
+  on?: boolean;
+  off?: boolean;
+  danger?: boolean;
+  keys?: string;
+  badge?: number;
+  heading?: undefined;
 }
 
-interface ToolGroup extends Tool {
-  tools: Tool[];
-  dangerTone?: boolean;
-}
+/** A line of a menu: something to do, a heading over what follows, or a rule. */
+type Line = Choice | { heading: string; id: string } | null;
 
-const GROUPS: ToolGroup[] = [
-  { id: 'select', label: 'Read', icon: 'menu_book', hint: 'Read, copy text, follow links and fill in forms', tools: [] },
-  {
-    id: 'highlight',
-    label: 'Mark up',
-    icon: 'ink_highlighter',
-    hint: 'Highlight, underline, strike out and comment',
-    tools: [
-      { id: 'highlight', label: 'Highlight', icon: 'ink_highlighter', hint: 'Drag over the words to highlight' },
-      { id: 'underline', label: 'Underline', icon: 'format_underlined', hint: 'Drag over the words to underline' },
-      { id: 'strikeout', label: 'Strike out', icon: 'strikethrough_s', hint: 'Drag over the words to strike out' },
-      { id: 'comment', label: 'Comment', icon: 'comment', hint: 'Select the words to comment on, or click anywhere' }
-    ]
-  },
-  {
-    id: 'text',
-    label: 'Edit',
-    icon: 'edit',
-    hint: 'Change text, add text, sign, make forms and crop',
-    tools: [
-      { id: 'text', label: 'Text', icon: 'text_fields', hint: 'Click a line to edit it, or an empty spot to add text' },
-      { id: 'sign', label: 'Sign', icon: 'signature', hint: 'Click where your signature should go' },
-      { id: 'field', label: 'Form', icon: 'ballot', hint: 'Click or drag where a field should go. Fill it in under Read' },
-      { id: 'crop', label: 'Crop', icon: 'crop', hint: 'Drag a box round what to keep' }
-    ]
-  },
-  {
-    id: 'blackout',
-    label: 'Redact',
-    icon: 'ink_marker',
-    hint: 'Remove text and pictures for good',
-    dangerTone: true,
-    tools: [
-      { id: 'blackout', label: 'Blackout', icon: 'ink_marker', hint: 'Select words, or drag a box elsewhere (Shift to start one on words). Leaves a box' },
-      { id: 'erase', label: 'Erase', icon: 'ink_eraser', hint: 'Select words, or drag a box elsewhere (Shift to start one on words). Leaves no box' },
-      { id: 'search', label: 'Search', icon: 'person_search', hint: 'Find text or personal details, and mark them all' }
-    ]
-  }
-];
+const KEY = 'vellum.ribbon';
 
-const THEME_ICONS = { system: 'brightness_auto', light: 'light_mode', dark: 'dark_mode' } as const;
-const THEME_LABELS = { system: 'Theme: as the device', light: 'Theme: light', dark: 'Theme: dark' };
-
+/**
+ * The ribbon: a button for each kind of work, most of which open a menu, and
+ * under it the settings of the tool in hand. It folds to the buttons' names
+ * alone, which still open their menus.
+ */
 @Component({
   selector: 'vl-ribbon-bar',
   standalone: true,
-  imports: [FormsModule, IconComponent, LogoComponent, SwatchesComponent],
+  imports: [IconComponent, ToolSettingsComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
+  host: {
+    class: 'block flex-none',
+    '(document:pointerdown)': 'onPointerDown($event)',
+    '(window:resize)': 'close()',
+    '(window:keydown)': 'onKey($event)'
+  },
   template: `
-    <header class="flex flex-none flex-col gap-1.5 px-3 pt-2.5 pb-1">
-      <!-- Primary top row: Brand + Minimalistic Ribbon + Quiet Actions -->
-      <div class="flex flex-wrap items-center justify-between gap-2 xl:flex-nowrap">
-        <!-- Left: Logo + sidebar toggle + filename -->
-        <div class="flex min-w-0 items-center gap-1.5">
-          @if (studio.hasDocument()) {
-            <button
-              type="button"
-              class="vl-icon-btn"
-              (click)="studio.sidebarOpen.set(!studio.sidebarOpen())"
-              [attr.aria-label]="studio.sidebarOpen() ? 'Hide page rail' : 'Show page rail'"
-              title="Toggle pages rail"
-            >
-              <vl-icon name="dock_to_right" [size]="18" />
-            </button>
-          }
-
-          <button
-            type="button"
-            class="flex items-center rounded-full px-1 py-1 transition-opacity hover:opacity-85"
-            (click)="openHome.emit()"
-            title="Vellum"
-          >
-            <vl-logo [size]="24" />
-          </button>
-
-          @if (studio.hasDocument()) {
-            <button
-              type="button"
-              class="hidden max-w-[10.5rem] items-center gap-1.5 truncate rounded-full bg-surface/80 px-2.5 py-1 text-xs font-medium text-ink-soft shadow-sm transition-colors hover:bg-surface hover:text-ink 2xl:inline-flex"
-              (click)="openFileRequested.emit()"
-              [title]="studio.filename() + ' (click to open another PDF)'"
-            >
-              <vl-icon name="description" [size]="14" />
-              <span class="truncate">{{ studio.filename() }}</span>
-            </button>
-          } @else {
-            <span class="vl-pill hidden bg-accent-soft text-accent sm:inline-flex">
-              <vl-icon name="lock" [size]="14" />
-              Stays on this device
-            </span>
-          }
-        </div>
-
-        <!-- Center: Minimalistic Segmented Ribbon (shown when a PDF is open) -->
-        @if (studio.hasDocument()) {
-          <nav class="vl-ribbon max-w-full overflow-x-auto" aria-label="Editor tools">
-            @for (group of groups; track group.id) {
-              <button
-                type="button"
-                [id]="'tool-' + group.id"
-                class="vl-ribbon-item whitespace-nowrap px-3 py-1 text-[0.8125rem]"
-                [class.vl-ribbon-item--active]="group === current() && !group.dangerTone"
-                [class.vl-ribbon-item--danger-active]="group === current() && group.dangerTone"
-                (click)="choose(group)"
-                [title]="group.hint"
-                [attr.aria-label]="group.label"
-                [attr.aria-pressed]="group === current()"
-              >
-                <vl-icon [name]="group.icon" [size]="16" />
-                <span class="hidden sm:inline">{{ group.label }}</span>
-              </button>
-            }
-          </nav>
-        }
-
-        <!-- Right: Undo/Redo, Theme, Apply & Burn, Export -->
-        <div class="flex items-center gap-1.5">
-          @if (studio.hasDocument()) {
-            <div class="hidden items-center gap-0.5 rounded-full bg-surface/80 p-0.5 shadow-sm lg:flex">
-              <button
-                type="button"
-                class="vl-icon-btn h-7 w-7"
-                [disabled]="!studio.canUndo() || studio.busy()"
-                (click)="studio.undo()"
-                title="Undo (Ctrl+Z)"
-                aria-label="Undo"
-              >
-                <vl-icon name="undo" [size]="16" />
-              </button>
-              <button
-                type="button"
-                class="vl-icon-btn h-7 w-7"
-                [disabled]="!studio.canRedo() || studio.busy()"
-                (click)="studio.redo()"
-                title="Redo (Ctrl+Shift+Z)"
-                aria-label="Redo"
-              >
-                <vl-icon name="redo" [size]="16" />
-              </button>
-            </div>
-
-            <button type="button" id="btn-find" class="vl-round-btn h-8 w-8 px-0" (click)="studio.openFind()" title="Find (Ctrl+F)" aria-label="Find">
-              <vl-icon name="search" [size]="16" />
-            </button>
-            <button
-              type="button"
-              id="btn-print"
-              class="vl-round-btn hidden h-8 w-8 px-0 sm:inline-flex"
-              [disabled]="studio.busy()"
-              (click)="studio.printPdf()"
-              title="Print (Ctrl+P)"
-              aria-label="Print"
-            >
-              <vl-icon name="print" [size]="16" />
-            </button>
-
-            @if (studio.pendingCount() > 0) {
-              <button
-                type="button"
-                id="btn-apply-burn"
-                class="py-1.5 text-xs sm:text-sm"
-                [class]="studio.redactions().length > 0 ? 'vl-btn-danger' : 'vl-btn-primary'"
-                [disabled]="studio.busy()"
-                (click)="studio.applyPendingChanges()"
-                [title]="studio.redactions().length > 0 ? 'Remove everything marked from the file for good' : 'Draw everything staged into the page'"
-              >
-                <vl-icon name="done_all" [size]="16" />
-                <span>Apply</span>
-                <span class="rounded-full bg-surface/20 px-1.5 text-xs font-bold">{{ studio.pendingCount() }}</span>
-              </button>
-            }
-
-            @if (studio.handle()) {
-              <button
-                type="button"
-                id="btn-save"
-                class="vl-round-btn h-8 w-8 px-0"
-                [disabled]="studio.busy() || !studio.unsaved()"
-                (click)="studio.save()"
-                [title]="'Save to ' + studio.handle()!.name + ' (Ctrl+S)'"
-                aria-label="Save"
-              >
-                <vl-icon name="save" [size]="16" />
-              </button>
-            }
-
-            <button
-              type="button"
-              id="btn-export-pdf"
-              class="vl-btn-primary py-1.5 text-xs sm:text-sm"
-              [disabled]="studio.busy()"
-              (click)="studio.exportPdf()"
-              title="Apply anything staged, check it, and download a copy"
-            >
-              <vl-icon name="download" [size]="16" />
-              <span class="sr-only whitespace-nowrap sm:not-sr-only">Export PDF</span>
-            </button>
-            <button
-              type="button"
-              id="btn-export-otherwise"
-              class="vl-round-btn h-8 w-8 px-0"
-              [disabled]="studio.busy()"
-              (click)="studio.exportOtherwise()"
-              title="Smaller, as pictures, split, flattened or with a password"
-              aria-label="Export another way"
-              aria-haspopup="dialog"
-            >
-              <vl-icon name="more_vert" [size]="16" />
-            </button>
-          }
-
-          <button
-            type="button"
-            class="vl-round-btn h-8 w-8 px-0"
-            (click)="theme.cycle()"
-            [title]="themeLabel()"
-            [attr.aria-label]="themeLabel() + '. Change theme'"
-          >
-            <vl-icon [name]="themeIcon()" [size]="16" />
-          </button>
-
-          <button
-            type="button"
-            class="vl-round-btn h-8 w-8 px-0"
-            [class.text-accent]="theme.highContrast()"
-            (click)="theme.toggleContrast()"
-            title="Toggle high contrast"
-            [attr.aria-pressed]="theme.highContrast()"
-            aria-label="High contrast"
-          >
-            <vl-icon name="contrast" [size]="16" />
-          </button>
-        </div>
-      </div>
-
-      <!-- What the tool in hand can do, and how it is set -->
-      @if (studio.hasDocument() && current()?.tools?.length) {
-        <div
-          class="mx-auto flex max-w-full flex-wrap items-center justify-center gap-x-3 gap-y-1.5 rounded-3xl bg-surface/90 px-2.5 py-1 text-xs text-ink-soft shadow-sm"
+    <nav
+      #bar
+      class="vl-ribbon-bar mx-2.5 flex items-center gap-0.5 overflow-x-auto bg-surface"
+      [class]="folded() ? 'rounded-full p-1' : 'rounded-3xl p-1.5'"
+      aria-label="Tools"
+      (scroll)="follow()"
+    >
+      @for (group of groups; track group.id) {
+        <button
+          type="button"
+          [id]="group.id === 'read' ? 'tool-select' : group.id === 'pan' ? 'tool-pan' : 'tab-' + group.id"
+          class="vl-tab"
+          [class.vl-tab--folded]="folded()"
+          [class.vl-tab--on]="group === current() && !group.danger"
+          [class.vl-tab--danger]="group === current() && group.danger"
+          [class.vl-tab--open]="open() === group.id"
+          [title]="group.title"
+          [attr.aria-pressed]="group === current()"
+          [attr.aria-haspopup]="hasMenu(group.id) ? 'menu' : null"
+          [attr.aria-expanded]="hasMenu(group.id) ? open() === group.id : null"
+          (click)="press(group, $event)"
+          (keydown.arrowdown)="hasMenu(group.id) && press(group, $event)"
         >
-          <div class="flex items-center gap-0.5" role="group" [attr.aria-label]="current()!.label">
-            @for (tool of current()!.tools; track tool.id) {
-              <button
-                type="button"
-                [id]="'sub-' + tool.id"
-                class="vl-ribbon-item whitespace-nowrap px-2.5 py-1 text-xs"
-                [class]="
-                  studio.activeTool() === tool.id
-                    ? current()!.dangerTone
-                      ? 'bg-danger-soft font-semibold text-danger'
-                      : 'bg-accent-soft font-semibold text-accent'
-                    : ''
-                "
-                (click)="studio.setTool(tool.id)"
-                [title]="tool.hint"
-                [attr.aria-pressed]="studio.activeTool() === tool.id"
-              >
-                <vl-icon class="hidden sm:block" [name]="tool.icon" [size]="14" />
-                {{ tool.label }}
-              </button>
-            }
-          </div>
-
-          @if (current()!.id === 'highlight') {
-            <span class="hidden h-3.5 w-px bg-line sm:block"></span>
-            <vl-swatches
-              [colors]="studio.activeTool() === 'underline' || studio.activeTool() === 'strikeout' ? lineColors : markupColors"
-              [value]="studio.markupColor()"
-              (picked)="studio.setMarkupColor($event)"
-            />
+          @if (!folded()) {
+            <vl-icon [name]="group.icon" [size]="22" />
           }
-          @if (selectionAction(); as action) {
-            <!-- For words selected by finger or keyboard, or before this tool was chosen -->
+          <span class="flex items-center">
+            {{ group.label }}
+            @if (hasMenu(group.id)) {
+              <vl-icon class="vl-tab-arrow" name="keyboard_arrow_down" [size]="16" />
+            }
+          </span>
+          @if (group.id === 'protect' && studio.metadataIssueCount() > 0) {
+            <span class="vl-tab-badge" [attr.aria-label]="studio.metadataIssueCount() + ' kinds of hidden data'">{{ studio.metadataIssueCount() }}</span>
+          }
+        </button>
+        @if (group.id === 'pan') {
+          <span class="mx-1.5 w-px flex-none bg-line" [class]="folded() ? 'h-4' : 'h-8'"></span>
+        }
+      }
+
+      <span class="min-w-0 flex-1"></span>
+      <span class="mx-1.5 w-px flex-none bg-line" [class]="folded() ? 'h-4' : 'h-8'"></span>
+
+      @for (button of ending(); track button.id) {
+        <button
+          type="button"
+          [id]="button.domId"
+          class="vl-tab"
+          [class]="button.phone ? 'md:hidden' : ''"
+          [class.vl-tab--folded]="folded()"
+          [class.vl-tab--open]="open() === button.id"
+          [disabled]="button.off"
+          [title]="button.title"
+          [attr.aria-label]="button.says ?? null"
+          [attr.aria-haspopup]="button.menu ? 'menu' : null"
+          [attr.aria-expanded]="button.menu ? open() === button.id : null"
+          (click)="button.menu ? toggle(button.menu, $event) : button.run!()"
+          (keydown.arrowdown)="button.menu && toggle(button.menu, $event)"
+        >
+          @if (!folded()) {
+            <vl-icon [name]="button.icon" [size]="22" />
+          }
+          <span class="flex items-center tabular-nums">
+            {{ button.label }}
+            @if (button.menu) {
+              <vl-icon class="vl-tab-arrow" name="keyboard_arrow_down" [size]="16" />
+            }
+          </span>
+        </button>
+      }
+
+      <button
+        type="button"
+        id="btn-fold-ribbon"
+        class="vl-icon-btn ml-0.5"
+        [class]="folded() ? 'h-7 w-7' : 'self-end'"
+        (click)="fold()"
+        [title]="(folded() ? 'Show the whole ribbon' : 'Show only the names') + ' (Ctrl+F1)'"
+        [attr.aria-label]="folded() ? 'Show the whole ribbon' : 'Show only the names'"
+      >
+        <vl-icon [name]="folded() ? 'keyboard_arrow_down' : 'keyboard_arrow_up'" [size]="18" />
+      </button>
+    </nav>
+
+    <!-- Folded, it is there only while a tool has something to set -->
+    @if (current(); as group) {
+      @if (!folded() || settable()) {
+        <!-- With nothing to set, it is only a word of help, for which a narrow window has no room -->
+        <vl-tool-settings [group]="group" [class]="settable() ? '' : 'max-lg:hidden'" />
+        @if (!settable()) {
+          <div class="h-1.5 lg:hidden"></div>
+        }
+      } @else {
+        <div class="h-1.5"></div>
+      }
+    } @else {
+      <div class="h-1.5"></div>
+    }
+
+    @if (open(); as menu) {
+      <div class="fixed inset-0 z-40 bg-slate-950/35 sm:hidden"></div>
+      <div
+        #menuBox
+        role="menu"
+        id="ribbon-menu"
+        [attr.aria-label]="menuName()"
+        class="vl-menu"
+        [style.--x.px]="at().x"
+        [style.--y.px]="at().y"
+        (keydown)="onMenuKey($event)"
+      >
+        @for (line of lines(); track line?.id ?? $index) {
+          @if (!line) {
+            <div class="mx-2.5 my-1.5 h-px bg-line" role="separator"></div>
+          } @else if (line.heading !== undefined) {
+            <p class="vl-eyebrow px-2.5 pb-1 pt-2">{{ line.heading }}</p>
+          } @else {
             <button
               type="button"
-              id="btn-mark-selection"
-              class="vl-btn-primary px-3 py-1 text-xs"
-              (pointerdown)="$event.preventDefault()"
-              (click)="studio.useSelection()"
+              role="menuitem"
+              [id]="'do-' + line.id"
+              class="vl-menu-item"
+              [class.vl-menu-item--on]="line.on && menu !== 'redact'"
+              [class.vl-menu-item--danger-on]="line.on && menu === 'redact'"
+              [class.text-danger]="line.danger"
+              [attr.aria-current]="line.on ? 'true' : null"
+              [disabled]="line.off"
+              (click)="pick(line)"
             >
-              {{ action }}
+              @if (line.icon) {
+                <vl-icon [name]="line.icon" [size]="20" [class.text-ink-soft]="!line.on && !line.danger" />
+              } @else {
+                <span class="w-5 flex-none"></span>
+              }
+              <span class="min-w-0 flex-1">
+                {{ line.label }}
+                @if (line.about) {
+                  <span class="block text-xs font-normal leading-4 text-ink-faint">{{ line.about }}</span>
+                }
+              </span>
+              @if (line.badge) {
+                <span class="rounded-full bg-warn-soft px-2 text-[0.6875rem] font-bold leading-4 text-warn">{{ line.badge }} found</span>
+              }
+              @if (line.keys) {
+                <kbd class="hidden pl-4 font-mono text-[0.6875rem] text-ink-faint sm:inline">{{ line.keys }}</kbd>
+              }
             </button>
           }
-
-          @if (studio.activeTool() === 'sign') {
-            <span class="h-3.5 w-px bg-line"></span>
-            @if (studio.signature(); as ink) {
-              <img [src]="ink.url" alt="Your signature" class="h-6 max-w-24 rounded bg-white object-contain px-1" />
-              <button type="button" class="vl-btn py-1 text-xs" (click)="studio.signing.set(true)">Change</button>
-            } @else {
-              <button type="button" id="btn-new-signature" class="vl-btn-primary py-1 text-xs" (click)="studio.signing.set(true)">
-                Make a signature
-              </button>
-            }
-          }
-
-          @if (studio.activeTool() === 'field') {
-            <span class="h-3.5 w-px bg-line"></span>
-            <div class="flex items-center gap-0.5" role="group" aria-label="Kind of field">
-              @for (kind of fieldKinds; track kind.id) {
-                <button
-                  type="button"
-                  [id]="'field-' + kind.id"
-                  class="vl-ribbon-item whitespace-nowrap px-2.5 py-1 text-xs"
-                  [class]="studio.fieldKind() === kind.id ? 'bg-accent-soft font-semibold text-accent' : ''"
-                  [attr.aria-pressed]="studio.fieldKind() === kind.id"
-                  (click)="studio.fieldKind.set(kind.id)"
-                >
-                  {{ kind.label }}
-                </button>
-              }
-            </div>
-          }
-
-          @if (studio.activeTool() === 'crop') {
-            @if (studio.cropBox(); as box) {
-              <span class="h-3.5 w-px bg-line"></span>
-              @if (studio.pagesLike(box.pageIndex).length > 1) {
-                <select
-                  #cropPages
-                  id="crop-pages"
-                  aria-label="Pages to crop"
-                  class="rounded-full border border-line bg-canvas px-2.5 py-0.5 text-xs text-ink focus:border-accent focus:outline-none"
-                  (change)="cropAll.set(cropPages.value === 'all')"
-                >
-                  <option value="this" [selected]="!cropAll()">Page {{ box.pageIndex + 1 }}</option>
-                  <option value="all" [selected]="cropAll()">
-                    {{ studio.pagesLike(box.pageIndex).length === studio.pages().length ? 'All' : 'The' }} {{ studio.pagesLike(box.pageIndex).length }} pages{{
-                      studio.pagesLike(box.pageIndex).length === studio.pages().length ? '' : ' of this size'
-                    }}
-                  </option>
-                </select>
-              }
-              <button
-                type="button"
-                id="btn-crop-hide"
-                class="vl-btn-primary whitespace-nowrap py-1 text-xs"
-                [disabled]="studio.busy()"
-                (click)="studio.crop(toCrop(), false)"
-                title="What is outside stays in the file, where others can bring it back"
-              >
-                Hide the rest
-              </button>
-              <button
-                type="button"
-                id="btn-crop-remove"
-                class="vl-btn-danger whitespace-nowrap py-1 text-xs"
-                [disabled]="studio.busy()"
-                (click)="studio.crop(toCrop(), true)"
-                title="What is outside is taken out of the file for good"
-              >
-                Remove the rest
-              </button>
-            } @else if (studio.activePage()?.cropped) {
-              <button type="button" id="btn-uncrop" class="vl-btn-secondary whitespace-nowrap py-1 text-xs" [disabled]="studio.busy()" (click)="studio.uncrop(studio.activePageIndex())">
-                Show all of page {{ studio.activePageIndex() + 1 }}
-              </button>
-            }
-          }
-
-          @if (studio.activeTool() === 'blackout') {
-            <span class="h-3.5 w-px bg-line"></span>
-            <div class="flex items-center gap-1.5">
-              <span class="text-ink-faint">Fill</span>
-              @for (swatch of blackoutColors; track swatch.hex) {
-                <button
-                  type="button"
-                  class="h-4 w-4 rounded-full border border-line transition-transform hover:scale-110"
-                  [style.background]="swatch.hex"
-                  [class.ring-2]="studio.blackoutColor() === swatch.hex"
-                  [class.ring-accent]="studio.blackoutColor() === swatch.hex"
-                  [class.ring-offset-1]="studio.blackoutColor() === swatch.hex"
-                  (click)="studio.blackoutColor.set(swatch.hex)"
-                  [title]="swatch.name"
-                  [attr.aria-label]="swatch.name"
-                ></button>
-              }
-            </div>
-            <span class="h-3.5 w-px bg-line"></span>
-            <label class="flex items-center gap-1.5">
-              <span class="text-ink-faint">Label</span>
-              <select
-                class="rounded-full border border-line bg-canvas px-2.5 py-0.5 text-xs text-ink focus:border-accent focus:outline-none"
-                [ngModel]="studio.blackoutLabel()"
-                (ngModelChange)="studio.blackoutLabel.set($event)"
-              >
-                @for (preset of exemptionPresets; track preset) {
-                  <option [value]="preset">{{ preset || 'None (solid box)' }}</option>
-                }
-              </select>
-            </label>
-          }
-
-          @if (studio.activeTool() === 'text') {
-            <span class="h-3.5 w-px bg-line"></span>
-            <label class="flex items-center gap-1.5">
-              <span class="text-ink-faint">Font</span>
-              <select
-                class="rounded-full border border-line bg-canvas px-2.5 py-0.5 text-xs text-ink focus:border-accent focus:outline-none"
-                [ngModel]="studio.textDraft()?.original ? 'Original' : (studio.textDraft()?.font ?? studio.activeTextFont())"
-                (ngModelChange)="setFont($event)"
-              >
-                @if (studio.textDraft()?.kind === 'replace') {
-                  <option value="Original">Document's own</option>
-                }
-                <option value="Helv">Helvetica (Sans)</option>
-                <option value="TiRo">Times (Serif)</option>
-                <option value="Cour">Courier (Mono)</option>
-              </select>
-            </label>
-            <label class="flex items-center gap-1.5">
-              <span class="text-ink-faint">Size</span>
-              <input
-                type="number"
-                min="4"
-                max="144"
-                step="any"
-                class="w-14 rounded-full border border-line bg-canvas px-2 py-0.5 text-center text-xs text-ink focus:border-accent focus:outline-none"
-                [ngModel]="size()"
-                (ngModelChange)="setSize(+$event || 12)"
-              />
-            </label>
-            <label class="flex items-center gap-1.5">
-              <span class="text-ink-faint">Ink</span>
-              <input
-                type="color"
-                class="h-5 w-6 cursor-pointer rounded border-0 bg-transparent p-0"
-                [ngModel]="(studio.textDraft()?.colorHex ?? studio.activeTextColor()).toLowerCase()"
-                (ngModelChange)="setInk($event)"
-              />
-            </label>
-          }
-          @if (lacking(); as lacking) {
-            <span class="pr-1.5 text-warn" role="status">{{ lacking }}</span>
-          } @else {
-            <span class="hidden pr-1.5 text-ink-faint lg:inline">{{ hint() }}</span>
-          }
-        </div>
-      }
-    </header>
+        }
+      </div>
+    }
   `
 })
 export class RibbonBarComponent {
   protected readonly studio = inject(PdfStudioService);
-  protected readonly theme = inject(ThemeService);
+  private readonly theme = inject(ThemeService);
+  private readonly host = inject<ElementRef<HTMLElement>>(ElementRef).nativeElement;
 
-  readonly openFileRequested = output<void>();
-  readonly openHome = output<void>();
-
-  protected readonly themeIcon = computed<IconName>(() => THEME_ICONS[this.theme.mode()]);
-  protected readonly themeLabel = computed(() => THEME_LABELS[this.theme.mode()]);
+  readonly addFilesRequested = output<void>();
+  readonly makePdfRequested = output<void>();
 
   protected readonly groups = GROUPS;
-  protected readonly markupColors = MARKUP_COLORS;
-  protected readonly lineColors = LINE_COLORS;
-  /** What would be done to the words selected, by the tool in hand. */
-  protected readonly selectionAction = computed(() => {
-    if (this.studio.textSelection().length === 0) return null;
-    switch (this.studio.activeTool()) {
-      case 'highlight':
-      case 'underline':
-      case 'strikeout':
-        return 'Mark selected words';
-      case 'comment':
-        return 'Comment on selected words';
-      case 'blackout':
-      case 'erase':
-        return 'Redact selected words';
+  protected readonly current = computed(() => GROUPS.find((g) => g.tools.some((t) => t.id === this.studio.activeTool())) ?? null);
+  /** Whether the tool in hand has settings, rather than only a word about how it is used. */
+  protected readonly settable = computed(() => !!this.current()?.inRow || ['text', 'crop', 'sign', 'field'].includes(this.studio.activeTool()));
+
+  protected readonly folded = signal(readFolded());
+  protected readonly open = signal<GroupId | null>(null);
+  protected readonly at = signal({ x: 0, y: 0 });
+  private opener: HTMLElement | null = null;
+  private readonly menuBox = viewChild<ElementRef<HTMLElement>>('menuBox');
+
+  protected readonly ending = computed(() => {
+    const plain = { menu: undefined as GroupId | undefined, run: undefined as (() => void) | undefined, off: false, phone: false, says: undefined as string | undefined };
+    const buttons: (typeof plain & { id: string; domId: string; label: string; icon: IconName; title: string })[] = [
+      { ...plain, id: 'view', domId: 'tab-view', label: 'Page view', icon: 'two_pager', title: 'One page across, or two', menu: 'view' },
+      {
+        ...plain,
+        id: 'zoom',
+        domId: 'tab-zoom',
+        label: `${Math.round(this.studio.zoom() * 100)}%`,
+        icon: 'zoom_in',
+        title: 'How large the page is shown',
+        says: `Zoom, ${Math.round(this.studio.zoom() * 100)}%`,
+        menu: 'zoom'
+      },
+      { ...plain, id: 'full', domId: 'btn-full-screen', label: 'Full screen', icon: 'fullscreen', title: 'Show only the page', run: () => this.fullScreen() },
+      { ...plain, id: 'print', domId: 'btn-print', label: 'Print', icon: 'print', title: 'Print (Ctrl+P)', off: this.studio.busy(), run: () => void this.studio.printPdf() },
+      { ...plain, id: 'undo', domId: 'tab-undo', label: 'Undo', icon: 'undo', title: 'Undo', phone: true, off: !this.studio.canUndo() || this.studio.busy(), run: () => void this.studio.undo() },
+      { ...plain, id: 'redo', domId: 'tab-redo', label: 'Redo', icon: 'redo', title: 'Redo', phone: true, off: !this.studio.canRedo() || this.studio.busy(), run: () => void this.studio.redo() },
+      { ...plain, id: 'theme', domId: 'tab-theme', label: 'Theme', icon: 'light_mode', title: 'Light, dark, or as the device', phone: true, run: () => this.theme.cycle() }
+    ];
+    return buttons;
+  });
+
+  protected readonly menuName = computed(() => GROUPS.find((g) => g.id === this.open())?.label ?? (this.open() === 'zoom' ? 'Zoom' : 'Page view'));
+  protected readonly lines = computed<Line[]>(() => {
+    const open = this.open();
+    return open ? this.menuOf(open) : [];
+  });
+
+  constructor() {
+    // Opens at its button, unless it would run off the window there, with its first line ready for the keys.
+    afterRenderEffect(() => {
+      const box = this.menuBox()?.nativeElement;
+      if (!box) return;
+      this.open();
+      this.at();
+      const most = window.innerWidth - box.offsetWidth - 10;
+      this.at.update((at) => (at.x > most ? { ...at, x: Math.max(10, most) } : at));
+    });
+    afterRenderEffect(() => {
+      if (this.open()) this.menuBox()?.nativeElement.querySelector<HTMLElement>('button:not(:disabled)')?.focus({ preventScroll: true });
+    });
+  }
+
+  protected hasMenu(id: GroupId): boolean {
+    return id !== 'read' && id !== 'pan';
+  }
+
+  private menuOf(id: GroupId): Line[] {
+    const s = this.studio;
+    const busy = s.busy();
+    const page = s.activePageIndex();
+    const tool = (mode: ToolMode): Choice => {
+      const t = GROUPS.flatMap((g) => g.tools).find((x) => x.id === mode)!;
+      return { id: mode, label: t.label, icon: t.icon, about: t.about, on: s.activeTool() === mode, run: () => s.setTool(mode) };
+    };
+    const field = (kind: NewFieldKind, label: string, icon: IconName): Choice => ({
+      id: `field-${kind}`,
+      label,
+      icon,
+      on: s.activeTool() === 'field' && s.fieldKind() === kind,
+      run: () => {
+        s.fieldKind.set(kind);
+        s.setTool('field');
+      }
+    });
+    const view = (kind: PageArrangement, label: string, icon: IconName, about?: string): Choice => ({ id: `view-${kind}`, label, icon, about, on: s.view() === kind, run: () => s.setView(kind) });
+
+    switch (id) {
+      case 'edit':
+        return [tool('text'), tool('crop')];
+      case 'mark':
+        return [tool('highlight'), tool('underline'), tool('strikeout'), null, tool('comment')];
+      case 'redact':
+        return [tool('blackout'), tool('erase'), null, { ...tool('search'), label: 'Search and redact' }];
+      case 'convert': {
+        const scans = s.pictures().length;
+        return [
+          { heading: 'Save a copy as', id: 'h1' },
+          { id: 'pictures', label: 'Pictures…', icon: 'photo_library', about: 'Each page as JPG or PNG', off: busy, run: () => void s.exportOtherwise('pictures') },
+          { id: 'smaller', label: 'A smaller PDF…', icon: 'compress', about: 'Sizes shown before you choose', off: busy, run: () => void s.exportOtherwise('smaller') },
+          null,
+          { heading: 'Take out', id: 'h2' },
+          { id: 'images', label: 'The images in it…', icon: 'image', about: 'Each as good as it is in the file', off: busy, run: () => void s.exportOtherwise('images') },
+          null,
+          { heading: 'Scanned pages', id: 'h3' },
+          {
+            id: 'recognise',
+            label: 'Recognise text',
+            icon: 'document_scanner',
+            about: scans > 0 ? `English. ${scans === 1 ? '1 page is a picture' : `${scans} pages are pictures`}` : 'No page here needs it',
+            off: busy || scans === 0,
+            run: () => void s.readPictures()
+          },
+          null,
+          { heading: 'Other files', id: 'h4' },
+          { id: 'make-pdf', label: 'Make one PDF…', icon: 'picture_as_pdf', about: 'From pictures and PDFs, joined', off: busy, run: () => this.makePdfRequested.emit() },
+          { id: 'batch', label: 'Convert several files…', icon: 'dynamic_feed', about: 'To PDFs, smaller PDFs or pictures', run: () => s.batching.set(true) }
+        ];
+      }
+      case 'pages':
+        return [
+          tool('pages'),
+          null,
+          { heading: 'Add', id: 'h1' },
+          { id: 'add-files', label: 'PDFs or pictures…', icon: 'library_add', about: 'At the end', off: busy, run: () => this.addFilesRequested.emit() },
+          { id: 'blank', label: 'Blank page', icon: 'note_add', about: `After page ${page + 1}`, off: busy, run: () => void s.insertBlankPage() },
+          null,
+          { heading: `Page ${page + 1}`, id: 'h2' },
+          { id: 'rotate', label: 'Rotate', icon: 'rotate_right', off: busy, run: () => void s.rotatePage(page, 90) },
+          { id: 'duplicate', label: 'Duplicate', icon: 'content_copy', off: busy, run: () => void s.duplicatePage(page) },
+          { id: 'delete-page', label: 'Delete', icon: 'delete', danger: true, off: busy || s.pages().length <= 1, run: () => void s.deletePages([page]) },
+          null,
+          { id: 'split', label: 'Split into files…', icon: 'splitscreen', about: 'By pages, ranges or bookmarks', off: busy, run: () => void s.exportOtherwise('split') }
+        ];
+      case 'sign':
+        return [
+          {
+            id: 'fill-in',
+            label: 'Fill in this form',
+            icon: 'edit_note',
+            about: s.fields().length > 0 ? 'Click a field and type' : 'This PDF has no fields to fill in',
+            off: s.fields().length === 0,
+            run: () => this.fillIn()
+          },
+          tool('sign'),
+          null,
+          { heading: 'Make a form', id: 'h1' },
+          field('text', 'Text box', 'text_fields'),
+          field('checkbox', 'Tick box', 'check_box'),
+          field('choice', 'List of choices', 'list_alt')
+        ];
+      case 'protect':
+        return [
+          { id: 'password', label: 'Set a password…', icon: 'key', about: 'On the copy you download', off: busy, run: () => void s.exportOtherwise('protect', [], true) },
+          { id: 'flatten', label: 'Flatten…', icon: 'layers', about: 'Fix answers and mark-up in place', off: busy, run: () => void s.exportOtherwise('protect', [], false) },
+          null,
+          { ...tool('metadata'), badge: s.metadataIssueCount() }
+        ];
+      case 'view':
+        return [
+          view('column', 'One page across', 'article'),
+          view('pairs', 'Two pages across', 'two_pager'),
+          view('book', 'Two, after the cover', 'auto_stories', 'As a printed book opens')
+        ];
+      case 'zoom': {
+        const size = (pct: number): Choice => ({ id: `zoom-${pct}`, label: `${pct}%`, on: Math.round(s.zoom() * 100) === pct, off: !s.zoomer, run: () => s.zoomer?.(pct / 100 / s.zoom()) });
+        return [
+          { id: 'zoom-in', label: 'Zoom in', icon: 'zoom_in', keys: 'Ctrl +', off: !s.zoomer, run: () => s.zoomer?.(1.15) },
+          { id: 'zoom-out', label: 'Zoom out', icon: 'zoom_out', keys: 'Ctrl −', off: !s.zoomer, run: () => s.zoomer?.(1 / 1.15) },
+          null,
+          ...[50, 100, 150, 200].map(size),
+          null,
+          { id: 'fit-width', label: 'Fit the width', icon: 'fit_width', on: s.fit() === 'width', run: () => s.setFit('width') },
+          { id: 'fit-page', label: 'Fit the whole page', icon: 'fit_page', on: s.fit() === 'page', run: () => s.setFit('page') }
+        ];
+      }
       default:
-        return null;
+        return [];
     }
-  });
-  protected readonly hint = computed(() => {
-    const draft = this.studio.textDraft();
-    if (this.studio.cropBox()) return 'Hidden parts can be brought back by anyone. Removed ones are gone.';
-    if (!draft) return this.currentTool()?.hint;
-    return draft.kind === 'replace' ? 'Enter to finish, Esc to leave it as it was' : 'Click away to finish, Esc to drop it';
-  });
-  /** Said when a look-alike font will be used, and why. */
-  protected readonly lacking = computed(() => {
-    const draft = this.studio.textDraft();
-    if (!draft?.original || !draft.missing) return null;
-    return draft.missing.length > 8
-      ? "The document's own font cannot be reused here. A look-alike will be used."
-      : `The document's own font has no ${[...draft.missing].join(' ')}. A look-alike will be used.`;
-  });
-  protected readonly current = computed(
-    () => GROUPS.find((g) => g.id === this.studio.activeTool() || g.tools.some((t) => t.id === this.studio.activeTool())) ?? null
-  );
-  protected readonly currentTool = computed(() => this.current()?.tools.find((t) => t.id === this.studio.activeTool()));
-  /** The tool last used in each group, which choosing the group brings back. */
-  private readonly last = new Map<ToolGroup, ToolMode>();
-
-  protected readonly fieldKinds = [
-    { id: 'text', label: 'Text box' },
-    { id: 'checkbox', label: 'Tick box' },
-    { id: 'choice', label: 'List' }
-  ] as const;
-  protected readonly cropAll = signal(false);
-  protected toCrop(): number[] {
-    const page = this.studio.cropBox()!.pageIndex;
-    return this.cropAll() ? this.studio.pagesLike(page) : [page];
   }
 
-  protected readonly blackoutColors = BLACKOUT_COLORS;
-  protected readonly exemptionPresets = EXEMPTION_PRESETS;
-
-  protected choose(group: ToolGroup): void {
-    const before = this.current();
-    if (before) this.last.set(before, this.studio.activeTool());
-    if (before !== group) this.studio.setTool(this.last.get(group) ?? group.id);
+  protected press(group: ToolGroup, event: Event): void {
+    if (this.hasMenu(group.id)) return this.toggle(group.id, event);
+    this.close();
+    this.studio.setTool(group.tools[0].id);
   }
 
-  protected setFont(font: string): void {
-    const draft = this.studio.textDraft();
-    if (font === 'Original') this.studio.changeText({ original: true });
-    else if (draft) this.studio.changeText({ font: font as PdfFontFamily, original: false });
-    if (font !== 'Original' && draft?.kind !== 'replace') this.studio.activeTextFont.set(font as PdfFontFamily);
-    // Back to the words being typed.
-    document.getElementById('text-draft')?.focus({ preventScroll: true });
+  protected toggle(id: GroupId, event: Event): void {
+    event.preventDefault();
+    event.stopPropagation();
+    if (this.open() === id) return this.close();
+    this.opener = event.currentTarget as HTMLElement;
+    const box = this.opener.getBoundingClientRect();
+    this.at.set({ x: box.left, y: box.bottom + (this.folded() ? 6 : 10) });
+    this.open.set(id);
   }
 
-  // While a line is open these set that line, and otherwise what is added next.
-  protected readonly size = computed(() => Math.round((this.studio.textDraft()?.fontSize ?? this.studio.activeTextSize()) * 10) / 10);
-
-  protected setSize(fontSize: number): void {
-    if (this.studio.textDraft()) this.studio.changeText({ fontSize });
-    if (this.studio.textDraft()?.kind !== 'replace') this.studio.activeTextSize.set(fontSize);
+  /** The ribbon can be scrolled on a narrow screen, and its button may come into view only as it is pressed. */
+  protected follow(): void {
+    const left = this.opener?.getBoundingClientRect().left;
+    if (this.open() && left !== undefined) this.at.update((at) => ({ ...at, x: Math.max(10, left) }));
   }
 
-  protected setInk(colorHex: string): void {
-    if (this.studio.textDraft()) this.studio.changeText({ colorHex });
-    if (this.studio.textDraft()?.kind !== 'replace') this.studio.activeTextColor.set(colorHex);
+  protected close(andBack = false): void {
+    if (!this.open()) return;
+    this.open.set(null);
+    if (andBack) this.opener?.focus({ preventScroll: true });
+  }
+
+  protected pick(line: Choice): void {
+    // First, so that a window this opens gives the focus back there when it closes.
+    this.close(true);
+    line.run();
+  }
+
+  private fillIn(): void {
+    this.studio.setTool('select');
+    const page = this.studio.activePageIndex();
+    const fields = this.studio.fields();
+    const next = fields.find((f) => f.pageIndex >= page) ?? fields[0];
+    if (next.pageIndex !== page) this.studio.selectPage(next.pageIndex, Math.max(0, next.rect[1] - 40));
+  }
+
+  private fullScreen(): void {
+    if (!['select', 'pan'].includes(this.studio.activeTool())) this.studio.setTool('select');
+    this.studio.fullScreen.set(true);
+  }
+
+  protected fold(): void {
+    this.close();
+    this.folded.update((f) => !f);
+    try {
+      localStorage.setItem(KEY, this.folded() ? 'folded' : 'whole');
+    } catch {
+      /* For this window only. */
+    }
+  }
+
+  protected onPointerDown(event: Event): void {
+    const target = event.target as Element;
+    if (this.open() && !target.closest('#ribbon-menu') && !(this.host.contains(target) && target.closest('[aria-haspopup]'))) this.close();
+  }
+
+  protected onKey(event: KeyboardEvent): void {
+    if ((event.ctrlKey || event.metaKey) && event.key === 'F1') {
+      event.preventDefault();
+      this.fold();
+    } else if (event.key === 'Escape') {
+      this.close(true);
+    }
+  }
+
+  protected onMenuKey(event: KeyboardEvent): void {
+    const lines = [...this.menuBox()!.nativeElement.querySelectorAll<HTMLElement>('button:not(:disabled)')];
+    const at = lines.indexOf(document.activeElement as HTMLElement);
+    const to = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: lines.length - 1 }[event.key];
+    if (to !== undefined) lines.at(to % lines.length)?.focus();
+    else if (event.key === 'Escape') this.close(true);
+    else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') this.beside(event.key === 'ArrowRight' ? 1 : -1);
+    else if (event.key === 'Tab') return this.close(true);
+    else if (event.key === 'Enter' || event.key === ' ') return event.stopPropagation();
+    // Ctrl and a letter still reach the rest of the app.
+    else return;
+    event.preventDefault();
+    event.stopPropagation();
+  }
+
+  /** Opens the menu next along. */
+  private beside(by: 1 | -1): void {
+    const buttons = [...this.host.querySelectorAll<HTMLElement>('nav [aria-haspopup]')];
+    const next = buttons[(buttons.indexOf(this.opener!) + by + buttons.length) % buttons.length];
+    next.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    next.click();
+  }
+}
+
+function readFolded(): boolean {
+  try {
+    return localStorage.getItem(KEY) === 'folded';
+  } catch {
+    return false;
   }
 }

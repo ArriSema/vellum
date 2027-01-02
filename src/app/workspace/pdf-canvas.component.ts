@@ -16,7 +16,7 @@ import {
 import { PagePlace } from '../engine/pdf-models';
 import { PdfStudioService } from '../engine/pdf-worker.service';
 import { FindBarComponent } from '../reader/find-bar.component';
-import { PageLayout, layOutPages, openingZoom, pageAt } from '../reader/page-layout';
+import { PAGE_GAP, PageLayout, firstOfRow, layOutPages, openingZoom, pageAt, rowOf, rowSizes } from '../reader/page-layout';
 import { selectedSpans, steadySelection } from '../reader/text-layer';
 import { IconComponent } from '../ui/icon/icon.component';
 import { PageViewComponent } from './page-view.component';
@@ -48,12 +48,16 @@ interface Anchor {
         aria-label="Document"
         (scroll)="onScroll()"
         (wheel)="onWheel($event)"
+        (pointerdown)="startPan($event)"
+        (pointermove)="pan($event)"
+        (pointerup)="endPan()"
+        (pointercancel)="endPan()"
       >
         <div class="relative" [style.width.px]="layout().width" [style.height.px]="layout().height">
           @for (page of mounted(); track studio.layoutVersion() + ':' + page.index) {
             <vl-page-view
               [page]="page"
-              [style.left.px]="(layout().width - layout().widths[page.index]) / 2"
+              [style.left.px]="layout().lefts[page.index]"
               [style.top.px]="layout().tops[page.index]"
               [style.width.px]="layout().widths[page.index]"
               [style.height.px]="layout().heights[page.index]"
@@ -68,7 +72,7 @@ interface Anchor {
 
       <div class="absolute left-1/2 top-3 z-30 flex w-max max-w-[calc(100%-1.5rem)] -translate-x-1/2 flex-col items-center gap-2">
         <!-- A scan: its words cannot be selected or found until they are read -->
-        @if (studio.pictures().length > 0 && !studio.picturesDismissed() && !studio.reading() && !studio.findOpen()) {
+        @if (studio.pictures().length > 0 && !studio.picturesDismissed() && !studio.recognising() && !studio.findOpen()) {
           <div
             class="flex max-w-full items-center gap-2 rounded-2xl border border-line bg-surface px-3 py-1.5 text-xs text-ink-soft shadow-lg"
             role="status"
@@ -85,7 +89,7 @@ interface Anchor {
         }
 
         <!-- Words lying on their side, or upside down -->
-        @if (studio.turned().length > 0 && !studio.turnedDismissed() && !studio.reading() && !studio.findOpen()) {
+        @if (studio.turned().length > 0 && !studio.turnedDismissed() && !studio.recognising() && !studio.findOpen()) {
           <div class="flex max-w-full items-center gap-2 rounded-2xl border border-line bg-surface px-3 py-1.5 text-xs text-ink-soft shadow-lg" role="status">
             <vl-icon name="rotate_right" [size]="16" class="text-accent" />
             <span>{{ studio.turned().length === 1 ? 'Page ' + (studio.turned()[0].pageIndex + 1) + ' is' : studio.turned().length + ' pages are' }} not the right way up.</span>
@@ -106,8 +110,8 @@ interface Anchor {
         <button
           type="button"
           class="vl-icon-btn h-7 w-7"
-          [disabled]="studio.activePageIndex() <= 0"
-          (click)="studio.selectPage(studio.activePageIndex() - 1)"
+          [disabled]="!studio.canStep(-1)"
+          (click)="studio.stepPage(-1)"
           title="Previous page"
           aria-label="Previous page"
         >
@@ -132,32 +136,26 @@ interface Anchor {
         <button
           type="button"
           class="vl-icon-btn h-7 w-7"
-          [disabled]="studio.activePageIndex() >= studio.pages().length - 1"
-          (click)="studio.selectPage(studio.activePageIndex() + 1)"
+          [disabled]="!studio.canStep(1)"
+          (click)="studio.stepPage(1)"
           title="Next page"
           aria-label="Next page"
         >
           <vl-icon name="chevron_right" [size]="16" />
         </button>
 
-        <span class="mx-1 h-4 w-px bg-line"></span>
-
-        <button type="button" class="vl-icon-btn h-7 w-7" (click)="zoomBy(1 / 1.15)" title="Zoom out (Ctrl+-)" aria-label="Zoom out">
-          <vl-icon name="zoom_out" [size]="16" />
-        </button>
-        <span class="min-w-[2.75rem] text-center font-mono text-[0.75rem] text-ink-soft">{{ zoomPct() }}%</span>
-        <button type="button" class="vl-icon-btn h-7 w-7" (click)="zoomBy(1.15)" title="Zoom in (Ctrl++)" aria-label="Zoom in">
-          <vl-icon name="zoom_in" [size]="16" />
-        </button>
-        <button
-          type="button"
-          class="vl-icon-btn h-7 w-7"
-          (click)="toggleFit()"
-          [title]="nextFit() === 'width' ? 'Fit the width' : 'Fit the whole page'"
-          [attr.aria-label]="nextFit() === 'width' ? 'Fit the width' : 'Fit the whole page'"
-        >
-          <vl-icon [name]="nextFit() === 'width' ? 'fit_width' : 'fit_page'" [size]="16" />
-        </button>
+        @if (studio.fullScreen()) {
+          <span class="mx-1 h-4 w-px bg-line"></span>
+          <button type="button" class="vl-icon-btn h-7 w-7" (click)="studio.zoomer?.(1 / 1.15)" title="Zoom out (Ctrl+-)" aria-label="Zoom out">
+            <vl-icon name="zoom_out" [size]="16" />
+          </button>
+          <button type="button" class="vl-icon-btn h-7 w-7" (click)="studio.zoomer?.(1.15)" title="Zoom in (Ctrl++)" aria-label="Zoom in">
+            <vl-icon name="zoom_in" [size]="16" />
+          </button>
+          <button type="button" class="vl-icon-btn h-7 w-7" (click)="studio.fullScreen.set(false)" title="Leave full screen (Esc)" aria-label="Leave full screen">
+            <vl-icon name="fullscreen_exit" [size]="16" />
+          </button>
+        }
       </div>
     </div>
   `
@@ -177,12 +175,10 @@ export class PdfCanvasComponent {
   /** Where this component itself last scrolled to, to tell its scrolling from the reader's. */
   private placedAt: number | null = null;
 
-  protected readonly zoomPct = computed(() => Math.round(this.studio.zoom() * 100));
-  protected readonly nextFit = computed(() => (this.studio.fit() === 'width' ? 'page' : 'width'));
   private readonly margin = computed(() => (this.viewport().width < 640 ? 10 : 24));
 
   protected readonly layout = computed<PageLayout>(() =>
-    layOutPages(this.studio.pages(), this.studio.zoom(), this.viewport().width, this.margin())
+    layOutPages(this.studio.pages(), this.studio.zoom(), this.viewport().width, this.margin(), this.studio.view())
   );
 
   private readonly near = computed(
@@ -190,7 +186,10 @@ export class PdfCanvasComponent {
       const layout = this.layout();
       const { height } = this.viewport();
       const top = this.scrollTop();
-      return [pageAt(layout, top - height * 0.75), pageAt(layout, top + height * 1.75)] as const;
+      const view = this.studio.view();
+      // To the end of the last row.
+      const last = firstOfRow(rowOf(pageAt(layout, top + height * 1.75), view) + 1, view) - 1;
+      return [pageAt(layout, top - height * 0.75), last] as const;
     },
     { equal: (a, b) => a[0] === b[0] && a[1] === b[1] }
   );
@@ -205,6 +204,8 @@ export class PdfCanvasComponent {
 
   constructor() {
     const destroyed = inject(DestroyRef);
+    this.studio.zoomer = (factor) => this.zoomBy(factor);
+    destroyed.onDestroy(() => (this.studio.zoomer = null));
     afterNextRender(() => {
       const el = this.scroller().nativeElement;
       const observer = new ResizeObserver(() => this.viewport.set({ width: el.clientWidth, height: el.clientHeight }));
@@ -243,9 +244,13 @@ export class PdfCanvasComponent {
       this.studio.layoutVersion();
       const margin = this.margin();
       const page = untracked(this.studio.activePage);
+      const view = this.studio.view();
       if (!fit || !page || width === 0) return;
-      const across = (width - 2 * margin) / page.width;
-      const zoom = fit === 'width' ? across : fit === 'page' ? Math.min(across, (height - 32) / page.height) : openingZoom(page, untracked(this.studio.pages), width - 2 * margin);
+      const rows = rowSizes(untracked(this.studio.pages), view);
+      const row = rows[rowOf(page.index, view)];
+      const room = width - 2 * margin - (view === 'column' ? 0 : PAGE_GAP);
+      const across = room / row.width;
+      const zoom = fit === 'width' ? across : fit === 'page' ? Math.min(across, (height - 32) / row.height) : openingZoom(row, rows, room);
       this.studio.applyZoom(Math.floor(zoom * 100) / 100);
     });
 
@@ -274,7 +279,7 @@ export class PdfCanvasComponent {
 
   private goTo(place: PagePlace, layout: PageLayout): void {
     const el = this.scroller().nativeElement;
-    const left = (layout.width - layout.widths[place.pageIndex]) / 2;
+    const left = layout.lefts[place.pageIndex];
     const top = layout.tops[place.pageIndex];
     let scrollTop = Math.max(0, top + place.y * layout.zoom - 12);
     let scrollLeft = el.scrollLeft;
@@ -287,13 +292,14 @@ export class PdfCanvasComponent {
     }
     this.scrollTo(scrollLeft, scrollTop);
     this.anchor = this.pointAt(0, 0);
+    this.notePlace();
   }
 
   private keepPlace(layout: PageLayout): void {
     const a = this.anchor;
     const pageIndex = Math.min(a.pageIndex, layout.tops.length - 1);
     if (pageIndex < 0) return;
-    const left = (layout.width - layout.widths[pageIndex]) / 2;
+    const left = layout.lefts[pageIndex];
     this.scrollTo(left + a.x * layout.zoom - a.atX, layout.tops[pageIndex] + a.y * layout.zoom - a.atY);
   }
 
@@ -310,7 +316,7 @@ export class PdfCanvasComponent {
     const el = this.scroller().nativeElement;
     const layout = this.layout();
     const pageIndex = pageAt(layout, el.scrollTop + atY);
-    const left = (layout.width - layout.widths[pageIndex]) / 2;
+    const left = layout.lefts[pageIndex];
     return {
       pageIndex,
       x: (el.scrollLeft + atX - left) / layout.zoom,
@@ -327,7 +333,44 @@ export class PdfCanvasComponent {
     if (this.placedAt !== null && Math.abs(el.scrollTop - this.placedAt) < 2) return;
     this.placedAt = null;
     this.anchor = this.pointAt(0, 0);
+    this.notePlace();
     this.studio.activePageIndex.set(pageAt(this.layout(), el.scrollTop + el.clientHeight * 0.4));
+  }
+
+  /** So that the file opens here again, if another is looked at meanwhile. */
+  private notePlace(): void {
+    const { pageIndex, y } = this.anchor;
+    this.studio.reading = { pageIndex, y: y + 12 / this.layout().zoom };
+  }
+
+  /** Where the page was taken hold of. A finger moves it anyway. */
+  private grip: { x: number; y: number; left: number; top: number; moving: boolean } | null = null;
+
+  protected startPan(event: PointerEvent): void {
+    if (this.studio.activeTool() !== 'pan' || event.button !== 0 || event.pointerType === 'touch') return;
+    const el = this.scroller().nativeElement;
+    this.grip = { x: event.clientX, y: event.clientY, left: el.scrollLeft, top: el.scrollTop, moving: false };
+  }
+
+  protected pan(event: PointerEvent): void {
+    const grip = this.grip;
+    if (!grip) return;
+    const el = this.scroller().nativeElement;
+    const [dx, dy] = [event.clientX - grip.x, event.clientY - grip.y];
+    // A click with an unsteady hand is still a click, on a link for one.
+    if (!grip.moving && Math.hypot(dx, dy) < 4) return;
+    if (!grip.moving) {
+      grip.moving = true;
+      el.setPointerCapture(event.pointerId);
+      el.classList.add('vl-panning');
+    }
+    el.scrollLeft = grip.left - dx;
+    el.scrollTop = grip.top - dy;
+  }
+
+  protected endPan(): void {
+    this.grip = null;
+    this.scroller().nativeElement.classList.remove('vl-panning');
   }
 
   protected onWheel(event: WheelEvent): void {
@@ -343,13 +386,6 @@ export class PdfCanvasComponent {
   protected zoomBy(factor: number, atX = this.viewport().width / 2, atY = this.viewport().height / 2): void {
     this.anchor = this.pointAt(atX, atY);
     this.studio.setZoom(this.studio.zoom() * factor);
-  }
-
-  protected toggleFit(): void {
-    const fit = this.nextFit();
-    this.studio.fit.set(fit);
-    // A whole page is worth seeing from its top.
-    if (fit === 'page') this.studio.selectPage(this.studio.activePageIndex());
   }
 
   protected goToTyped(box: HTMLInputElement): void {
@@ -385,12 +421,11 @@ export class PdfCanvasComponent {
 
     const el = this.scroller().nativeElement;
     const sideways = el.scrollWidth > el.clientWidth + 1;
-    const page = this.studio.activePageIndex();
     const screenful = el.clientHeight * 0.9;
     // Space and Enter press a button, wherever it is; everything else reads on.
     const onControl = !!target.closest('button, a');
-    if (event.key === 'ArrowLeft' && !sideways && !event.shiftKey) this.studio.selectPage(page - 1);
-    else if (event.key === 'ArrowRight' && !sideways && !event.shiftKey) this.studio.selectPage(page + 1);
+    if (event.key === 'ArrowLeft' && !sideways && !event.shiftKey) this.studio.stepPage(-1);
+    else if (event.key === 'ArrowRight' && !sideways && !event.shiftKey) this.studio.stepPage(1);
     else if (event.shiftKey && event.key !== ' ') return;
     else if (event.key === 'Home') el.scrollTo({ top: 0 });
     else if (event.key === 'End') el.scrollTo({ top: el.scrollHeight });
