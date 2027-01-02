@@ -32,6 +32,7 @@ import {
 
 import { compressed } from './compress';
 import { copyPages, leaveForm } from './page-copy';
+import { OutlineEdit, editOutline, isCropped, lettersOutside, settleEdge, showWhole, stripOutside } from './page-crop';
 import { entry, listOf, setAnnots } from './pdf-objects';
 import { isJpeg, plainJpeg, uprightMatrix } from './jpeg';
 
@@ -283,7 +284,8 @@ export class MuPdfCore {
         index: i,
         width: Math.max(1, bounds[2] - bounds[0]),
         height: Math.max(1, bounds[3] - bounds[1]),
-        rotation: ((rotation % 360) + 360) % 360
+        rotation: ((rotation % 360) + 360) % 360,
+        cropped: isCropped(page.getObject())
       });
     }
     return {
@@ -1101,6 +1103,86 @@ export class MuPdfCore {
     }
   }
 
+  /**
+   * Cuts pages to a box, given as it lies on the page as shown. What is outside is only hidden, as with any cropped PDF,
+   * or taken out of the file.
+   */
+  cropPages(pageIndices: number[], box: PdfRect, remove: boolean): EngineState {
+    const P = this.mupdf.PDFPage;
+    const keep = normalizeRect(box);
+    return this.atomically(() => {
+      if (remove) {
+        const doc = this.requireDoc();
+        for (const index of pageIndices) {
+          const page = doc.loadPage(index) as MuPdfNamespace.PDFPage;
+          const outside = (b: PdfRect) => !rectsOverlap(normalizeRect(b), keep);
+          for (const annot of page.getAnnotations()) if (outside(annot.getBounds() as PdfRect)) page.deleteAnnotation(annot);
+          for (const link of page.getLinks()) if (outside(link.getBounds() as PdfRect)) page.deleteLink(link);
+          const fields = page.getWidgets().filter((w) => outside(w.getBounds() as PdfRect)).map((w) => w.getObject());
+          if (fields.length > 0) removeWidgets(doc, page.getObject(), fields);
+          stripOutside(P, page, keep);
+        }
+        purgeAlternateText(doc, new Set(pageIndices));
+        this.commitAndReload(doc);
+      }
+      const doc = this.requireDoc();
+      for (const index of pageIndices) {
+        const page = doc.loadPage(index) as MuPdfNamespace.PDFPage;
+        if (remove && lettersOutside(page, keep)) throw new Error(`Some words outside the box on page ${index + 1} could not be removed, so nothing was changed.`);
+        page.setPageBox('CropBox', keep);
+        if (remove) settleEdge(page.getObject());
+      }
+      const bytes = this.commitAndReload(doc);
+      return { summary: this.getSummary(), bytes };
+    });
+  }
+
+  /** Shows all there is of pages that were cropped. */
+  uncropPages(pageIndices: number[]): EngineState {
+    const doc = this.requireDoc();
+    return this.atomically(() => {
+      for (const index of pageIndices) showWhole(doc.findPage(index));
+      const bytes = this.commitAndReload(doc);
+      return { summary: this.getSummary(), bytes };
+    });
+  }
+
+  editOutline(edit: OutlineEdit): EngineState {
+    const doc = this.requireDoc();
+    return this.atomically(() => {
+      editOutline(doc, edit);
+      const bytes = this.commitAndReload(doc);
+      return { summary: this.getSummary(), bytes };
+    });
+  }
+
+  /** A copy to hand over: with form answers and mark-up fixed into the pages, or a password to open it, or both. */
+  protectedCopy({ flatten, password }: { flatten: boolean; password: string }): Uint8Array {
+    const doc = this.mupdf.Document.openDocument(new Uint8Array(this.getBytes()), 'application/pdf').asPDF()!;
+    if (flatten) {
+      for (let i = 0; i < doc.countPages(); i++) {
+        const page = doc.loadPage(i) as MuPdfNamespace.PDFPage;
+        // The marker of a note that can no longer be opened says nothing.
+        for (const annot of page.getAnnotations()) if (['Text', 'Popup', 'FileAttachment'].includes(annot.getType())) page.deleteAnnotation(annot);
+      }
+      this.applySanitizationInPlace(doc, { ...NO_SCRUBBING, scrubFormFields: true });
+      doc.bake(true, false);
+    }
+    let options = 'garbage=4,clean,compress';
+    if (password) {
+      // MuPDF takes its options as one line of text, divided by commas.
+      if (password.includes(',')) throw new Error('A password cannot have a comma in it here. Choose another.');
+      if (new TextEncoder().encode(password).length > 127) throw new Error('That password is too long.');
+      options += `,encrypt=aes-256,user-password=${password},owner-password=${password}`;
+    }
+    const bytes = new Uint8Array(doc.saveToBuffer(options).asUint8Array());
+    const copy = this.mupdf.Document.openDocument(new Uint8Array(bytes), 'application/pdf');
+    if (copy.needsPassword() !== !!password || (password && copy.authenticatePassword(password) === 0) || copy.countPages() !== doc.countPages()) {
+      throw new Error('The copy did not open as it should, so it was not downloaded.');
+    }
+    return bytes;
+  }
+
   /** A smaller version of a PDF, which need not be the one that is open. */
   compress(bytes: Uint8Array, level: SmallerLevel, progress?: (done: number, of: number) => void): Uint8Array {
     return compressed(this.mupdf, bytes, level, progress);
@@ -1460,6 +1542,7 @@ interface Setting {
 
 type PlacedEdit = TextEditItem & { setting?: Setting };
 
+const NO_SCRUBBING = Object.fromEntries(Object.keys(DEFAULT_SANITIZE_OPTIONS).map((key) => [key, false])) as unknown as SanitizeOptions;
 /** The most pixels a page is saved as a picture with. */
 const MAX_PICTURE = 50e6;
 const NOTE_SIZE = 20;

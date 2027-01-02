@@ -15,12 +15,11 @@ import { IconComponent } from '../ui/icon/icon.component';
       aria-label="Document pages"
     >
       <div class="flex items-center justify-between px-1.5">
-        @if (studio.outline().length > 0) {
           <div class="flex items-center gap-0.5 rounded-full bg-surface/80 p-0.5 shadow-sm">
             @for (view of views; track view.id) {
               <button
                 type="button"
-                class="rounded-full px-2.5 py-1 text-xs font-medium transition-colors"
+                class="rounded-full px-2 py-1 text-xs font-medium transition-colors"
                 [class]="showing() === view.id ? 'bg-accent-soft text-accent' : 'text-ink-soft hover:text-ink'"
                 [attr.aria-pressed]="showing() === view.id"
                 (click)="chosen.set(view.id)"
@@ -29,9 +28,6 @@ import { IconComponent } from '../ui/icon/icon.component';
               </button>
             }
           </div>
-        } @else {
-          <span class="vl-eyebrow">Pages ({{ studio.pages().length }})</span>
-        }
         <button
           type="button"
           class="vl-icon-btn h-6 w-6"
@@ -161,10 +157,10 @@ export class PageRailComponent {
 
   protected readonly views = [
     { id: 'pages', label: 'Pages' },
-    { id: 'contents', label: 'Contents' }
+    { id: 'contents', label: 'Bookmarks' }
   ] as const;
   protected readonly chosen = signal<'pages' | 'contents'>('pages');
-  protected readonly showing = computed(() => (this.studio.outline().length > 0 ? this.chosen() : 'pages'));
+  protected readonly showing = this.chosen.asReadonly();
 
   constructor() {
     const host = inject<ElementRef<HTMLElement>>(ElementRef).nativeElement;

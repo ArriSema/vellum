@@ -4,7 +4,7 @@ A PDF reader, editor and redaction tool that runs entirely in the browser, built
 
 ## What it does
 
-- **Read.** Pages scroll in one column, at the window's width, a whole page, or any zoom (Ctrl and the wheel, or a pinch on a trackpad). Text can be selected and copied, links followed, and the document's bookmarks used as a table of contents. Find (Ctrl+F) steps through matches; Search, below, marks them.
+- **Read.** Pages scroll in one column, at the window's width, a whole page, or any zoom (Ctrl and the wheel, or a pinch on a trackpad). Text can be selected and copied, links followed, and the document's bookmarks used as a table of contents. Bookmarks can be added, renamed and deleted. Find (Ctrl+F) steps through matches; Search, below, marks them.
 - **Keys.** Page Up and Down, Space, Home, End and the up and down arrows scroll; left and right turn a page; Ctrl with +, - or 0 zooms; F3 goes to the next match; Ctrl+P prints; Ctrl+A selects the page being read.
 - **Fill in forms.** While reading, type in a form's fields, tick its boxes and choose from its lists.
 - **Mark up.** Highlight, underline or strike out words, in any colour, and comment on words or anywhere on a page. Each tool keeps its own colour; lines start black. They are saved as standard PDF annotations, which other readers can show and change, and carry no name.
@@ -21,7 +21,8 @@ A PDF reader, editor and redaction tool that runs entirely in the browser, built
 - **Works offline, and installs.** After the first visit it opens with no connection. Installed from the browser, it has its own window, and can be chosen to open PDFs from the computer's files.
 - **Pages.** Drag to reorder, rotate, duplicate, insert blank. Select several to move, download, save as pictures or delete together. A page that is copied, downloaded or joined to another document keeps its comments, links and form fields.
 - **Join files and turn pictures into PDFs.** Open, add or drop several PDFs and pictures at once (JPG, PNG, HEIC, WebP, AVIF, GIF and BMP). They are put together in the order of their names, as one step to undo. A photo is shown the right way up and kept as it was taken, without the place, time and phone it records.
-- **Export another way.** A smaller PDF, at one of two sizes, each worked out and shown before it is downloaded. Or pages as JPG or PNG, for a screen or for print, several of them in a ZIP.
+- **Crop.** Drag a box round what to keep, for one page or all of the same size. The rest is either hidden, as other PDF programs do it, or taken out of the file. A page that arrives cropped can be shown whole again.
+- **Export another way.** A smaller PDF, at one of two sizes, each worked out and shown before it is downloaded. Or pages as JPG or PNG, for a screen or for print, several of them in a ZIP. Or several PDFs: one for every few pages, for ranges you type, or for each bookmark. Or a copy that is flattened, opens only with a password (AES-256), or both.
 - **Metadata.** See and edit the document's details, and scrub them with XMP, comments, form fields (flattened, so what they show stays), bookmarks, attachments and scripts.
 - **A check after every redaction.** The stripped file is saved and reopened before any box is drawn, and each marked region is read again for text. The finished file's hidden data (details, bookmarks, comments, fields, tags) is then searched for the redacted words. Export stops the first time if either finds something. The panel shows the file's SHA-256.
 
@@ -40,6 +41,10 @@ A PDF reader, editor and redaction tool that runs entirely in the browser, built
 - **A signature here is a picture**, not a digital certificate. Changing a PDF that has a digital signature makes that signature invalid, as it should. Signing or typing over a field that has a coloured background fixes that field as it is.
 - **Redacted pages lose their picture descriptions**, since those can repeat redacted words.
 - **A smaller PDF is smaller by its pictures.** They are brought down to the detail that shows at their size on the page. A file that is mostly words has little to save, and Vellum says so. Black and white scans and pictures in printing inks are left as they are.
+- **Cropping that hides is not redaction.** What is outside the box stays in the file, and anyone can bring it back. "Remove the rest" takes out words, picture pixels, comments and form fields, and checks that no words are left. A line drawing that crosses the edge stays in the file whole, though only the part inside shows.
+- **Flattening is not a lock.** It fixes form answers and mark-up into the page, where a PDF editor can still change them, as it can any page. What comments say, and files pinned to a page, are left out of the copy.
+- **A forgotten password cannot be recovered.** One cannot have a comma in it, which MuPDF does not take. Someone who has the password can do anything with the file.
+- **Files split from a PDF have no bookmarks.** A new bookmark goes at the top level, in the order of the pages, and leads to the top of its page.
 - **Joined files bring their pages, not their bookmarks.** Only those of the first PDF are kept, and not when a picture comes before it. A form field whose name is taken is given another.
 - **HEIC photos need a connection the first time** in browsers that cannot read them (all but Safari), for about 2 MB. HEIC, WebP, AVIF, GIF and BMP pictures are turned into JPEGs; an animation gives its first picture.
 - **Undo keeps the earlier versions in memory** until the document is closed. They are never part of the exported file.

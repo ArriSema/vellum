@@ -311,12 +311,42 @@ const NOTE_TITLES: Record<string, string> = { Highlight: 'Highlight', Underline:
       </div>
     }
 
+    <!-- What a crop would keep, with the rest in shade -->
+    @if (crop(); as box) {
+      <div class="pointer-events-none absolute inset-0 overflow-hidden">
+        <div
+          class="absolute"
+          style="box-shadow: 0 0 0 9999px rgb(2 6 23 / 0.45)"
+          [style.left.%]="toLeftPct(now(box))"
+          [style.top.%]="toTopPct(now(box))"
+          [style.width.%]="toWidthPct(now(box))"
+          [style.height.%]="toHeightPct(now(box))"
+        ></div>
+      </div>
+      <div
+        id="crop-box"
+        class="vl-movable absolute border-2 border-accent"
+        [style.left.%]="toLeftPct(now(box))"
+        [style.top.%]="toTopPct(now(box))"
+        [style.width.%]="toWidthPct(now(box))"
+        [style.height.%]="toHeightPct(now(box))"
+        (pointerdown)="grab($event, 'crop', box)"
+        (click)="$event.stopPropagation()"
+      >
+        @for (corner of corners; track corner) {
+          <span class="vl-handle" [class]="'vl-handle--' + corner" (pointerdown)="grab($event, 'crop', box, corner)"></span>
+        }
+      </div>
+    }
+
     <!-- Active live drag rectangle -->
     @if (dragRect(); as dr) {
       <div
         class="pointer-events-none absolute rounded-[2px]"
         [class]="
-          studio.activeTool() === 'blackout'
+          studio.activeTool() === 'crop'
+            ? 'border-2 border-accent'
+            : studio.activeTool() === 'blackout'
             ? 'border-2 border-danger bg-ink/60'
             : 'border-2 border-dashed border-danger bg-white/75'
         "
@@ -426,9 +456,13 @@ export class PageViewComponent {
   protected dragStart: [number, number] | null = null;
   protected readonly dragRect = signal<PdfRect | null>(null);
 
-  protected readonly drawing = computed(() => this.studio.activeTool() === 'blackout' || this.studio.activeTool() === 'erase');
-  protected readonly wordsSelectable = computed(() => !['text', 'sign'].includes(this.studio.activeTool()));
-  protected readonly matchesStageable = computed(() => !this.studio.findOpen() && (this.drawing() || this.studio.activeTool() === 'search'));
+  protected readonly drawing = computed(() => ['blackout', 'erase', 'crop'].includes(this.studio.activeTool()));
+  protected readonly crop = computed(() => {
+    const box = this.studio.cropBox();
+    return box?.pageIndex === this.page().index ? { id: 'crop', rect: box.rect } : null;
+  });
+  protected readonly wordsSelectable = computed(() => !['text', 'sign', 'crop'].includes(this.studio.activeTool()));
+  protected readonly matchesStageable = computed(() => !this.studio.findOpen() && (['blackout', 'erase', 'search'].includes(this.studio.activeTool())));
   protected readonly draft = computed(() => {
     const draft = this.studio.textDraft();
     return draft?.pageIndex === this.page().index ? draft : null;
@@ -457,7 +491,7 @@ export class PageViewComponent {
   protected readonly corners = ['nw', 'ne', 'sw', 'se'] as const;
 
   /** Something staged that the pointer has hold of, and where it would be put if let go now. */
-  protected held: { kind: 'mark' | 'text' | 'signature'; id: string; rect: PdfRect; from: [number, number]; corner: Corner | null } | null = null;
+  protected held: { kind: 'mark' | 'text' | 'signature' | 'crop'; id: string; rect: PdfRect; from: [number, number]; corner: Corner | null } | null = null;
   protected readonly live = signal<{ id: string; rect: PdfRect } | null>(null);
   /** The click that follows a drag, or one that only lets go of what was selected, is not for the page. */
   private spent = false;
@@ -529,14 +563,14 @@ export class PageViewComponent {
 
   protected grab(
     event: PointerEvent,
-    kind: 'mark' | 'text' | 'signature',
-    item: RedactionMark | TextEditItem | SignatureItem,
+    kind: 'mark' | 'text' | 'signature' | 'crop',
+    item: RedactionMark | TextEditItem | SignatureItem | { id: string; rect: PdfRect },
     corner: Corner | null = null
   ): void {
     event.stopPropagation();
     this.spent = false;
     if (event.button !== 0 || this.studio.busy() || (event.target as Element).closest('button')) return;
-    this.studio.select(kind, item.id);
+    if (kind !== 'crop') this.studio.select(kind, item.id);
     const from = this.clientToPdfPoint(event);
     if (!from || ('textRects' in item && item.textRects?.length)) return;
     this.held = { kind, id: item.id, rect: item.rect, from, corner };
@@ -597,9 +631,9 @@ export class PageViewComponent {
     this.studio.finishText();
     this.studio.select(null);
 
-    if (tool === 'blackout' || tool === 'erase') {
+    if (this.drawing()) {
       // On words, the browser selects them. A finger draws, and selects by being held down.
-      if (event.pointerType !== 'touch' && !event.shiftKey && this.onWords(pt)) return;
+      if (tool !== 'crop' && event.pointerType !== 'touch' && !event.shiftKey && this.onWords(pt)) return;
       event.stopPropagation();
       document.getSelection()?.removeAllRanges();
       this.dragStart = pt;
@@ -688,7 +722,8 @@ export class PageViewComponent {
     if (this.held) {
       const live = this.live();
       if (live) {
-        this.studio.place(this.held.kind, live.id, live.rect);
+        if (this.held.kind === 'crop') this.studio.cropBox.set({ pageIndex: this.page().index, rect: live.rect });
+        else this.studio.place(this.held.kind, live.id, live.rect);
         this.spent = true;
       }
       this.held = null;
@@ -706,6 +741,11 @@ export class PageViewComponent {
     }
     if (!rect) return;
     if (rect[2] - rect[0] < 5 || rect[3] - rect[1] < 5) return;
+    if (this.studio.activeTool() === 'crop') {
+      const { index, width, height } = this.page();
+      this.studio.cropBox.set({ pageIndex: index, rect: [Math.max(0, rect[0]), Math.max(0, rect[1]), Math.min(width, rect[2]), Math.min(height, rect[3])] });
+      return;
+    }
     const mode = this.studio.activeTool() === 'erase' ? 'erase' : 'blackout';
     this.studio.addRedaction(rect, mode, { source: 'manual', pageIndex: this.page().index });
   }

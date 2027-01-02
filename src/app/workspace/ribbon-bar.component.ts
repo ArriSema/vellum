@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, computed, inject, output } from '@angular/core';
+import { ChangeDetectionStrategy, Component, computed, inject, output, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { BLACKOUT_COLORS, EXEMPTION_PRESETS, LINE_COLORS, MARKUP_COLORS, PdfFontFamily, ToolMode } from '../engine/pdf-models';
 import { PdfStudioService } from '../engine/pdf-worker.service';
@@ -37,10 +37,11 @@ const GROUPS: ToolGroup[] = [
     id: 'text',
     label: 'Edit',
     icon: 'edit',
-    hint: 'Change text, add text and sign',
+    hint: 'Change text, add text, sign and crop',
     tools: [
       { id: 'text', label: 'Text', icon: 'text_fields', hint: 'Click a line to edit it, or an empty spot to add text' },
-      { id: 'sign', label: 'Sign', icon: 'signature', hint: 'Click where your signature should go' }
+      { id: 'sign', label: 'Sign', icon: 'signature', hint: 'Click where your signature should go' },
+      { id: 'crop', label: 'Crop', icon: 'crop', hint: 'Drag a box round what to keep' }
     ]
   },
   {
@@ -220,7 +221,7 @@ const THEME_LABELS = { system: 'Theme: as the device', light: 'Theme: light', da
               class="vl-round-btn h-8 w-8 px-0"
               [disabled]="studio.busy()"
               (click)="studio.exportOtherwise()"
-              title="A smaller PDF, or the pages as pictures"
+              title="Smaller, as pictures, split, flattened or with a password"
               aria-label="Export another way"
               aria-haspopup="dialog"
             >
@@ -309,6 +310,52 @@ const THEME_LABELS = { system: 'Theme: as the device', light: 'Theme: light', da
             } @else {
               <button type="button" id="btn-new-signature" class="vl-btn-primary py-1 text-xs" (click)="studio.signing.set(true)">
                 Make a signature
+              </button>
+            }
+          }
+
+          @if (studio.activeTool() === 'crop') {
+            @if (studio.cropBox(); as box) {
+              <span class="h-3.5 w-px bg-line"></span>
+              @if (studio.pagesLike(box.pageIndex).length > 1) {
+                <select
+                  #cropPages
+                  id="crop-pages"
+                  aria-label="Pages to crop"
+                  class="rounded-full border border-line bg-canvas px-2.5 py-0.5 text-xs text-ink focus:border-accent focus:outline-none"
+                  (change)="cropAll.set(cropPages.value === 'all')"
+                >
+                  <option value="this" [selected]="!cropAll()">Page {{ box.pageIndex + 1 }}</option>
+                  <option value="all" [selected]="cropAll()">
+                    {{ studio.pagesLike(box.pageIndex).length === studio.pages().length ? 'All' : 'The' }} {{ studio.pagesLike(box.pageIndex).length }} pages{{
+                      studio.pagesLike(box.pageIndex).length === studio.pages().length ? '' : ' of this size'
+                    }}
+                  </option>
+                </select>
+              }
+              <button
+                type="button"
+                id="btn-crop-hide"
+                class="vl-btn-primary whitespace-nowrap py-1 text-xs"
+                [disabled]="studio.busy()"
+                (click)="studio.crop(toCrop(), false)"
+                title="What is outside stays in the file, where others can bring it back"
+              >
+                Hide the rest
+              </button>
+              <button
+                type="button"
+                id="btn-crop-remove"
+                class="vl-btn-danger whitespace-nowrap py-1 text-xs"
+                [disabled]="studio.busy()"
+                (click)="studio.crop(toCrop(), true)"
+                title="What is outside is taken out of the file for good"
+              >
+                Remove the rest
+              </button>
+            } @else if (studio.activePage()?.cropped) {
+              <button type="button" id="btn-uncrop" class="vl-btn-secondary whitespace-nowrap py-1 text-xs" [disabled]="studio.busy()" (click)="studio.uncrop(studio.activePageIndex())">
+                Show all of page {{ studio.activePageIndex() + 1 }}
               </button>
             }
           }
@@ -427,6 +474,7 @@ export class RibbonBarComponent {
   });
   protected readonly hint = computed(() => {
     const draft = this.studio.textDraft();
+    if (this.studio.cropBox()) return 'Hidden parts can be brought back by anyone. Removed ones are gone.';
     if (!draft) return this.currentTool()?.hint;
     return draft.kind === 'replace' ? 'Enter to finish, Esc to leave it as it was' : 'Click away to finish, Esc to drop it';
   });
@@ -444,6 +492,12 @@ export class RibbonBarComponent {
   protected readonly currentTool = computed(() => this.current()?.tools.find((t) => t.id === this.studio.activeTool()));
   /** The tool last used in each group, which choosing the group brings back. */
   private readonly last = new Map<ToolGroup, ToolMode>();
+
+  protected readonly cropAll = signal(false);
+  protected toCrop(): number[] {
+    const page = this.studio.cropBox()!.pageIndex;
+    return this.cropAll() ? this.studio.pagesLike(page) : [page];
+  }
 
   protected readonly blackoutColors = BLACKOUT_COLORS;
   protected readonly exemptionPresets = EXEMPTION_PRESETS;

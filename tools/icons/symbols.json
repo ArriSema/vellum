@@ -1,5 +1,6 @@
 [
   "add",
+  "bookmark_add",
   "brightness_auto",
   "check",
   "chevron_left",
@@ -8,6 +9,7 @@
   "comment",
   "content_copy",
   "contrast",
+  "crop",
   "dark_mode",
   "delete",
   "description",

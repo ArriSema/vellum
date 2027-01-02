@@ -30,7 +30,9 @@ import {
 } from './pdf-models';
 import { FileHandle } from './file-access';
 import { inOrder, kindOf, sourceOf } from './source-files';
+import type { OutlineEdit } from './page-crop';
 import { moveTogether } from './page-order';
+import { Part } from './split';
 import { TextReader, startReader } from '../reader/ocr';
 import { rotateRect } from './rotate-rect';
 
@@ -52,6 +54,8 @@ export interface Draft extends HistorySnapshot {
 
 /** Why saving over the file needs a yes first. */
 export type OverwriteReason = 'redacted' | 'unlocked' | 'changed';
+
+export type ExportKind = 'smaller' | 'pictures' | 'split' | 'protect';
 
 type EngineResult = { summary: DocumentSummary; bytes: Uint8Array };
 
@@ -186,7 +190,9 @@ export class PdfStudioService {
   /** Whether what is under way can be stopped between two pages. */
   readonly stoppable = signal(false);
   /** The other ways to export, while they are open, and the pages chosen for them. */
-  readonly exporting = signal<{ kind: 'smaller' | 'pictures'; pages: number[] } | null>(null);
+  readonly exporting = signal<{ kind: ExportKind; pages: number[] } | null>(null);
+  /** The box drawn on a page to crop to. */
+  readonly cropBox = signal<{ pageIndex: number; rect: PdfRect } | null>(null);
   /** The pages whose words lie sideways or upside down, and whether the offer to turn them has been put away. */
   readonly turned = signal<PageTurn[]>([]);
   readonly turnedDismissed = signal(false);
@@ -386,6 +392,7 @@ export class PdfStudioService {
     // Search shows the same matches in its own panel.
     if (tool === 'search') this.findOpen.set(false);
     else if (tool === 'pages' && this.findOpen()) this.closeFind();
+    this.cropBox.set(null);
     this.activeTool.set(tool);
   }
 
@@ -393,6 +400,7 @@ export class PdfStudioService {
     this.signatures.set([]);
     this.select(null);
     this.noteDraft.set(null);
+    this.cropBox.set(null);
     this.textSelection.set([]);
     this.typing.set(false);
   }
@@ -808,7 +816,7 @@ export class PdfStudioService {
 
   async extractPages(pages: number[]): Promise<void> {
     await this.settle();
-    if ([...this.redactions(), ...this.textEdits(), ...this.signatures()].some((x) => pages.includes(x.pageIndex))) {
+    if (this.stagedOn(pages)) {
       this.toast.show('Changes are staged on these pages. Apply them first, or the copy would still hold the original content.', 'danger', 6000);
       return;
     }
@@ -819,6 +827,60 @@ export class PdfStudioService {
       const base = this.baseName();
       this.triggerDownload(new Uint8Array(bytes), `${base}-${one ? `page-${pages[0] + 1}` : `${pages.length}-pages`}.pdf`);
       this.toast.show(one ? `Downloaded page ${pages[0] + 1}.` : `Downloaded ${pages.length} pages as one PDF.`, 'success');
+    });
+  }
+
+  // --- Cropping ---
+
+  /** The pages of the same size as one, which the same box fits. */
+  pagesLike(pageIndex: number): number[] {
+    const like = this.pages()[pageIndex];
+    return this.pages().filter((p) => Math.abs(p.width - like.width) < 1 && Math.abs(p.height - like.height) < 1).map((p) => p.index);
+  }
+
+  /** Cuts pages to the box drawn, and hides what is outside or takes it out of the file. */
+  async crop(pages: number[], remove: boolean): Promise<void> {
+    const box = this.cropBox();
+    if (!box) return;
+    await this.settle();
+    if (this.stagedOn(pages)) {
+      this.toast.show('Changes are staged on these pages. Apply or remove them before cropping.', 'danger', 6000);
+      return;
+    }
+    await this.change(pages.length === 1 ? 'Cropping page…' : 'Cropping pages…', async () => {
+      this.accept(await this.callWorker<EngineResult>({ type: 'cropPages', pageIndices: pages, box: box.rect, remove }), true);
+      if (remove) this.redacted.set(true);
+      this.selectPage(box.pageIndex);
+      const which = pages.length === 1 ? `page ${pages[0] + 1}` : `${pages.length} pages`;
+      this.toast.show(
+        remove ? `Cropped ${which}. What was outside is gone from the file.` : `Cropped ${which}. What is outside is hidden, but still in the file.`,
+        'success',
+        6000
+      );
+    });
+  }
+
+  async uncrop(pageIndex: number): Promise<void> {
+    await this.settle();
+    if (this.stagedOn([pageIndex])) {
+      this.toast.show('Changes are staged on this page. Apply or remove them first.', 'danger', 6000);
+      return;
+    }
+    await this.change('Showing the whole page…', async () => {
+      this.accept(await this.callWorker<EngineResult>({ type: 'uncropPages', pageIndices: [pageIndex] }), true);
+      this.selectPage(pageIndex);
+    });
+  }
+
+  private stagedOn(pages: number[]): boolean {
+    return [...this.redactions(), ...this.textEdits(), ...this.signatures()].some((x) => pages.includes(x.pageIndex));
+  }
+
+  // --- Bookmarks ---
+
+  async editBookmarks(edit: OutlineEdit): Promise<void> {
+    await this.change(edit.kind === 'delete' ? 'Deleting bookmark…' : 'Saving bookmark…', async () => {
+      this.accept(await this.callWorker<EngineResult>({ type: 'editOutline', edit }));
     });
   }
 
@@ -1192,7 +1254,7 @@ export class PdfStudioService {
   readonly size = computed(() => this.currentBytes()?.length ?? 0);
 
   /** Opens the other ways to export, for some pages if any are given. */
-  async exportOtherwise(kind: 'smaller' | 'pictures' = 'smaller', pages: number[] = []): Promise<void> {
+  async exportOtherwise(kind: ExportKind = 'smaller', pages: number[] = []): Promise<void> {
     await this.settle();
     if (this.hasDocument() && !this.busy()) this.exporting.set({ kind, pages: [...pages].sort((a, b) => a - b) });
   }
@@ -1218,34 +1280,76 @@ export class PdfStudioService {
         this.toast.show(`Exported ${nameOf(pages[0])}`, 'success');
         return;
       }
-      this.stoppable.set(true);
-      try {
-        const { Zip, ZipPassThrough } = await import('fflate');
-        const parts: Blob[] = [];
-        const zip = new Zip((err, chunk) => {
-          if (err) throw err;
-          // Handed to the browser as it comes, which can keep it on disk.
-          parts.push(new Blob([new Uint8Array(chunk)]));
-        });
-        for (const [i, page] of pages.entries()) {
-          if (this.stopping) {
-            this.toast.show('Stopped. Nothing was exported.', 'info');
-            return;
-          }
-          this.busyLabel.set(`Drawing page ${page + 1} (${i + 1} of ${pages.length})`);
-          // Pictures are squeezed already.
-          const entry = new ZipPassThrough(nameOf(page));
-          zip.add(entry);
-          entry.push(await draw(page), true);
-        }
-        zip.end();
-        const name = `${base}-pages.zip`;
-        this.triggerDownload(new Blob(parts), name, 'application/zip');
-        this.toast.show(`Exported ${pages.length} pictures in ${name}`, 'success');
-      } finally {
-        this.stoppable.set(false);
-      }
+      const name = `${base}-pages.zip`;
+      const done = await this.zipped(name, pages.length, async (i) => {
+        this.busyLabel.set(`Drawing page ${pages[i] + 1} (${i + 1} of ${pages.length})`);
+        return { name: nameOf(pages[i]), bytes: await draw(pages[i]) };
+      });
+      if (done) this.toast.show(`Exported ${pages.length} pictures in ${name}`, 'success');
     });
+  }
+
+  /** Downloads the document as several, in a ZIP. */
+  async exportParts(parts: Part[]): Promise<void> {
+    await this.settle();
+    if (this.pendingCount() > 0 || parts.length === 0) return;
+    this.stopping = false;
+    await this.attempt('Splitting…', async () => {
+      const base = this.baseName();
+      const digits = String(parts.length).length;
+      const name = `${base}-split.zip`;
+      const done = await this.zipped(name, parts.length, async (i) => {
+        this.busyLabel.set(`Making file ${i + 1} of ${parts.length}`);
+        // Numbered, so that they stay in order and no two share a name.
+        return {
+          name: `${base} ${String(i + 1).padStart(digits, '0')} ${parts[i].name}.pdf`,
+          bytes: await this.callWorker<Uint8Array>({ type: 'extractPages', pageIndices: parts[i].pages })
+        };
+      });
+      if (done) this.toast.show(`Exported ${parts.length} ${parts.length === 1 ? 'PDF' : 'PDFs'} in ${name}`, 'success');
+    });
+  }
+
+  /** Downloads a copy that is flattened, or opens only with a password. */
+  async exportProtected(flatten: boolean, password: string): Promise<void> {
+    await this.settle();
+    if (this.pendingCount() > 0) return;
+    await this.attempt('Making the copy…', async () => {
+      const bytes = await this.callWorker<Uint8Array>({ type: 'protectedCopy', flatten, password });
+      const name = `${this.baseName()}-${password ? 'protected' : 'flattened'}.pdf`;
+      this.triggerDownload(bytes, name);
+      this.toast.show(`Exported ${name}. The document open here is as it was.`, 'success', 5000);
+    });
+  }
+
+  /** Makes files one by one and downloads them as a ZIP, unless stopped on the way. */
+  private async zipped(name: string, count: number, make: (i: number) => Promise<{ name: string; bytes: Uint8Array }>): Promise<boolean> {
+    this.stoppable.set(true);
+    try {
+      const { Zip, ZipPassThrough } = await import('fflate');
+      const parts: Blob[] = [];
+      const zip = new Zip((err, chunk) => {
+        if (err) throw err;
+        // Handed to the browser as it comes, which can keep it on disk.
+        parts.push(new Blob([new Uint8Array(chunk)]));
+      });
+      for (let i = 0; i < count; i++) {
+        if (this.stopping) {
+          this.toast.show('Stopped. Nothing was exported.', 'info');
+          return false;
+        }
+        const file = await make(i);
+        // Pictures and PDFs are squeezed already.
+        const entry = new ZipPassThrough(file.name);
+        zip.add(entry);
+        entry.push(file.bytes, true);
+      }
+      zip.end();
+      this.triggerDownload(new Blob(parts), name, 'application/zip');
+      return true;
+    } finally {
+      this.stoppable.set(false);
+    }
   }
 
   private baseName(): string {
@@ -1370,7 +1474,10 @@ export class PdfStudioService {
     this.currentBytes.set(res.bytes);
     this.summary.set(res.summary);
     this.version.update((v) => v + 1);
-    if (pagesMoved) this.layoutVersion.update((v) => v + 1);
+    if (pagesMoved) {
+      this.layoutVersion.update((v) => v + 1);
+      this.cropBox.set(null);
+    }
     this.lastVerification.set(null);
   }
 

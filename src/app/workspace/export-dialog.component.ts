@@ -1,6 +1,7 @@
 import { ChangeDetectionStrategy, Component, ElementRef, computed, effect, inject, signal, untracked, viewChild } from '@angular/core';
 import { PictureFormat, SmallerLevel } from '../engine/pdf-models';
-import { PdfStudioService } from '../engine/pdf-worker.service';
+import { ExportKind, PdfStudioService } from '../engine/pdf-worker.service';
+import { atBookmarks, byRanges, everyFew } from '../engine/split';
 import { Shrinker, startShrinker } from '../engine/smaller';
 import { IconComponent } from '../ui/icon/icon.component';
 
@@ -9,7 +10,7 @@ interface Copy {
   failed?: string;
 }
 
-/** Other ways out than the PDF as it stands: a smaller copy, or its pages as pictures. */
+/** Other ways out than the PDF as it stands: a smaller copy, its pages as pictures, several PDFs, or one that is fixed or locked. */
 @Component({
   selector: 'vl-export-dialog',
   standalone: true,
@@ -23,7 +24,7 @@ interface Copy {
           @for (kind of kinds; track kind.id) {
             <button
               type="button"
-              class="flex-1 rounded-full px-3 py-1.5 text-sm font-semibold transition-colors"
+              class="flex-1 rounded-full px-2 py-1.5 text-sm font-semibold transition-colors"
               [class]="studio.exporting()?.kind === kind.id ? 'bg-surface text-ink shadow-sm' : 'text-ink-soft hover:text-ink'"
               [attr.aria-pressed]="studio.exporting()?.kind === kind.id"
               (click)="show(kind.id)"
@@ -78,6 +79,96 @@ interface Copy {
               </li>
             }
           </ul>
+        } @else if (studio.exporting()?.kind === 'split') {
+          <fieldset class="mt-4">
+            <legend class="text-sm text-ink-soft">Makes several PDFs of this one, together in a ZIP file.</legend>
+            <div class="mt-3 flex flex-col gap-3">
+              <label class="flex cursor-pointer items-center gap-2 text-sm text-ink">
+                <input type="radio" name="split-by" class="h-4 w-4 accent-accent" [checked]="splitBy() === 'every'" (change)="splitBy.set('every')" />
+                A file for every
+                <input
+                  #everyBox
+                  type="number"
+                  id="split-every"
+                  min="1"
+                  [max]="studio.pages().length"
+                  class="vl-input w-16 px-2 py-1 text-center"
+                  aria-label="Pages in each file"
+                  [value]="every()"
+                  (input)="every.set(+everyBox.value); splitBy.set('every')"
+                />
+                {{ every() === 1 ? 'page' : 'pages' }}
+              </label>
+              <label class="flex cursor-pointer items-center gap-2 text-sm text-ink">
+                <input type="radio" name="split-by" class="h-4 w-4 accent-accent" [checked]="splitBy() === 'ranges'" (change)="splitBy.set('ranges')" />
+                These pages
+                <input
+                  #rangesBox
+                  id="split-ranges"
+                  class="vl-input min-w-0 flex-1 px-2.5 py-1"
+                  placeholder="1-3, 4, 5-"
+                  aria-label="Pages for each file, such as 1-3, 4, 5-"
+                  [value]="ranges()"
+                  (input)="ranges.set(rangesBox.value); splitBy.set('ranges')"
+                />
+              </label>
+              @if (chapters().length > 0) {
+                <label class="flex cursor-pointer items-center gap-2 text-sm text-ink">
+                  <input type="radio" name="split-by" class="h-4 w-4 accent-accent" [checked]="splitBy() === 'bookmarks'" (change)="splitBy.set('bookmarks')" />
+                  A file for each bookmark, named after it
+                </label>
+              }
+            </div>
+            <p id="split-says" class="mt-3 min-h-5 text-sm" [class]="splitProblem() ? 'text-danger' : 'text-ink-soft'" role="status">
+              {{ splitProblem() || (parts().length === 0 ? 'Say which pages go in each file.' : parts().length === 1 ? '1 file.' : parts().length + ' files.') }}
+            </p>
+          </fieldset>
+        } @else if (studio.exporting()?.kind === 'protect') {
+          <div class="mt-4 flex flex-col gap-4">
+            <label class="flex cursor-pointer items-start gap-2.5">
+              <input #flatBox id="protect-flatten" type="checkbox" class="mt-0.5 h-4 w-4 flex-none accent-accent" [checked]="flatten()" (change)="flatten.set(flatBox.checked)" />
+              <span>
+                <span class="block text-sm font-semibold text-ink">Flatten</span>
+                <span class="block text-xs leading-5 text-ink-soft">
+                  Form answers and mark-up become part of the page, so they can no longer be filled in, moved or deleted as such. What comments say is left out.
+                </span>
+              </span>
+            </label>
+            <div>
+              <label class="flex cursor-pointer items-start gap-2.5">
+                <input #lockBox id="protect-lock" type="checkbox" class="mt-0.5 h-4 w-4 flex-none accent-accent" [checked]="lock()" (change)="lock.set(lockBox.checked)" />
+                <span>
+                  <span class="block text-sm font-semibold text-ink">Ask for a password</span>
+                  <span class="block text-xs leading-5 text-ink-soft">
+                    The copy is encrypted, and opens only with it. Vellum does not keep the password, and nobody can recover it.
+                  </span>
+                </span>
+              </label>
+              @if (lock()) {
+                <div class="mt-2 flex items-center gap-2 pl-6">
+                  <input
+                    #passwordBox
+                    id="protect-password"
+                    class="vl-input"
+                    [type]="showing() ? 'text' : 'password'"
+                    autocomplete="new-password"
+                    placeholder="Password"
+                    aria-label="Password"
+                    [value]="password()"
+                    (input)="password.set(passwordBox.value)"
+                  />
+                  <button type="button" class="vl-btn flex-none" [attr.aria-pressed]="showing()" (click)="showing.set(!showing())">
+                    {{ showing() ? 'Hide' : 'Show' }}
+                  </button>
+                </div>
+                @if (password().includes(',')) {
+                  <p class="mt-1 pl-6 text-xs text-danger" role="alert">It cannot have a comma in it.</p>
+                } @else if (password() && password().length < 10) {
+                  <p class="mt-1 pl-6 text-xs text-warn" role="status">Short passwords can be guessed by a computer. Several words together are better.</p>
+                }
+              }
+            </div>
+          </div>
         } @else {
           <div class="mt-4 flex flex-col gap-4">
             <fieldset>
@@ -126,6 +217,16 @@ interface Copy {
             <vl-icon name="download" [size]="16" />
             Download {{ pages().length === 1 ? '1 picture' : pages().length + ' pictures' }}
           </button>
+        } @else if (studio.exporting()?.kind === 'split' && studio.pendingCount() === 0) {
+          <button type="button" id="btn-download-parts" class="vl-btn-primary" [disabled]="studio.busy() || parts().length === 0" (click)="split()">
+            <vl-icon name="download" [size]="16" />
+            Download
+          </button>
+        } @else if (studio.exporting()?.kind === 'protect' && studio.pendingCount() === 0) {
+          <button type="button" id="btn-download-protected" class="vl-btn-primary" [disabled]="studio.busy() || !canProtect()" (click)="protect()">
+            <vl-icon name="download" [size]="16" />
+            Download
+          </button>
         }
       </footer>
     </dialog>
@@ -136,8 +237,10 @@ export class ExportDialogComponent {
   private readonly dialog = viewChild.required<ElementRef<HTMLDialogElement>>('dialog');
 
   protected readonly kinds = [
-    { id: 'smaller', label: 'Smaller PDF' },
-    { id: 'pictures', label: 'Pages as pictures' }
+    { id: 'smaller', label: 'Smaller' },
+    { id: 'pictures', label: 'Pictures' },
+    { id: 'split', label: 'Split' },
+    { id: 'protect', label: 'Protect' }
   ] as const;
   protected readonly levels = [
     { id: 'good', label: 'Good for printing', about: 'Pictures at about 170 dots to the inch' },
@@ -174,6 +277,30 @@ export class ExportDialogComponent {
     return this.which() === 'this' ? [this.studio.activePageIndex()] : this.studio.pages().map((p) => p.index);
   });
 
+  protected readonly splitBy = signal<'every' | 'ranges' | 'bookmarks'>('every');
+  protected readonly every = signal(1);
+  protected readonly ranges = signal('');
+  protected readonly chapters = computed(() => atBookmarks(this.studio.outline(), this.studio.pages().length));
+  private readonly division = computed(() => {
+    const count = this.studio.pages().length;
+    if (this.splitBy() === 'bookmarks') return this.chapters();
+    return this.splitBy() === 'every' ? everyFew(this.every(), count) : byRanges(this.ranges(), count);
+  });
+  protected readonly parts = computed(() => {
+    const split = this.division();
+    return typeof split === 'string' ? [] : split;
+  });
+  protected readonly splitProblem = computed(() => {
+    const split = this.division();
+    return typeof split === 'string' ? split : '';
+  });
+
+  protected readonly flatten = signal(false);
+  protected readonly lock = signal(false);
+  protected readonly password = signal('');
+  protected readonly showing = signal(false);
+  protected readonly canProtect = computed(() => (this.lock() ? this.password() !== '' && !this.password().includes(',') : this.flatten()));
+
   constructor() {
     effect(() => {
       const dialog = this.dialog().nativeElement;
@@ -181,6 +308,7 @@ export class ExportDialogComponent {
       const ready = this.studio.pendingCount() === 0;
       untracked(() => {
         if (wanted && !dialog.open) {
+          if (this.chapters().length === 0 && this.splitBy() === 'bookmarks') this.splitBy.set('every');
           this.which.set(wanted.pages.length > 0 ? 'chosen' : 'all');
           dialog.showModal();
         } else if (!wanted && dialog.open) dialog.close();
@@ -189,7 +317,7 @@ export class ExportDialogComponent {
     });
   }
 
-  protected show(kind: 'smaller' | 'pictures'): void {
+  protected show(kind: ExportKind): void {
     this.studio.exporting.update((e) => e && { ...e, kind });
   }
 
@@ -223,7 +351,21 @@ export class ExportDialogComponent {
     this.shrinker = null;
     this.copies.set({});
     this.working.set(null);
+    this.password.set('');
+    this.showing.set(false);
     this.studio.exporting.set(null);
+  }
+
+  protected split(): void {
+    const parts = this.parts();
+    this.dialog().nativeElement.close();
+    void this.studio.exportParts(parts);
+  }
+
+  protected protect(): void {
+    const [flatten, password] = [this.flatten(), this.lock() ? this.password() : ''];
+    this.dialog().nativeElement.close();
+    void this.studio.exportProtected(flatten, password);
   }
 
   protected download(): void {

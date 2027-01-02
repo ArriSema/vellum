@@ -1,5 +1,6 @@
 /// <reference lib="webworker" />
 
+import { OutlineEdit } from './page-crop';
 import { heicToJpeg } from './heic';
 import { MuPdfCore, MuPdfModule, PasswordError } from './mupdf-core';
 import type {
@@ -40,6 +41,10 @@ type WorkerCommand =
   | { type: 'deletePages'; pageIndices: number[] }
   | { type: 'duplicatePage'; pageIndex: number }
   | { type: 'insertBlankPage'; afterIndex: number }
+  | { type: 'cropPages'; pageIndices: number[]; box: PdfRect; remove: boolean }
+  | { type: 'uncropPages'; pageIndices: number[] }
+  | { type: 'editOutline'; edit: OutlineEdit }
+  | { type: 'protectedCopy'; flatten: boolean; password: string }
   | { type: 'combineFiles' | 'addFiles'; files: SourceFile[] }
   | { type: 'renderPicture'; pageIndex: number; dpi: number; format: PictureFormat }
   | { type: 'heicToJpeg'; bytes: Uint8Array }
@@ -162,6 +167,18 @@ addEventListener('message', async (event: MessageEvent<WorkerRequest>) => {
         break;
       case 'insertBlankPage':
         result = core.insertBlankPage(command.afterIndex);
+        break;
+      case 'cropPages':
+        result = core.cropPages(command.pageIndices, command.box, command.remove);
+        break;
+      case 'uncropPages':
+        result = core.uncropPages(command.pageIndices);
+        break;
+      case 'editOutline':
+        result = core.editOutline(command.edit);
+        break;
+      case 'protectedCopy':
+        result = core.protectedCopy(command);
         break;
       case 'combineFiles':
         result = core.combineFiles(command.files);

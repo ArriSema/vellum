@@ -8,6 +8,7 @@ export type ToolMode =
   | 'comment'
   | 'text'
   | 'sign'
+  | 'crop'
   | 'blackout'
   | 'erase'
   | 'search'
@@ -23,6 +24,8 @@ export interface PageInfo {
   width: number;
   height: number;
   rotation: number;
+  /** Whether part of it is out of sight, past the edge it is shown to. */
+  cropped: boolean;
 }
 
 /** A file to be made part of a document. Pictures are JPEG or PNG: others are turned into one of those first. */
